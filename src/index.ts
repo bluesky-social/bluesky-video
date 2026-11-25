@@ -1,9 +1,45 @@
 import type {
   BlueskyVideoError,
-  BlueskyVideoViewProps
+  BlueskyVideoViewProps,
+  VideoActivationInsets,
+  VideoBudget,
+  VideoBudgetChangeEvent,
+  VideoDebugOverrides,
+  VideoDeviceTier,
+  VideoPreloadState,
+  VideoPressure
 } from './BlueskyVideo.types'
-import {updateActiveVideoViewAsync} from './BlueskyVideoModule'
+import {
+  addVideoBudgetChangeListener,
+  clearVideoScope,
+  getVideoPreloadStateAsync,
+  setVideoDebugOverrides,
+  setVideoPreloadQueue,
+  setVideoScopeActivationInsets,
+  setVideoScopeEnabled,
+  updateActiveVideoViewAsync
+} from './BlueskyVideoModule'
 import {BlueskyVideoView} from './BlueskyVideoView'
 
-export {BlueskyVideoView, updateActiveVideoViewAsync}
-export type {BlueskyVideoError, BlueskyVideoViewProps}
+export {
+  addVideoBudgetChangeListener,
+  BlueskyVideoView,
+  clearVideoScope,
+  getVideoPreloadStateAsync,
+  setVideoDebugOverrides,
+  setVideoPreloadQueue,
+  setVideoScopeActivationInsets,
+  setVideoScopeEnabled,
+  updateActiveVideoViewAsync
+}
+export type {
+  BlueskyVideoError,
+  BlueskyVideoViewProps,
+  VideoActivationInsets,
+  VideoBudget,
+  VideoBudgetChangeEvent,
+  VideoDebugOverrides,
+  VideoDeviceTier,
+  VideoPreloadState,
+  VideoPressure
+}
