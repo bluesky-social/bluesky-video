@@ -236,12 +236,14 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
       return
     }
 
-    // The view was moved under a different view controller. Don't reparent while fullscreen is up;
-    // the exit handler calls this again once it's over.
+    // Leave containment alone while AVKit has the controller fullscreen. The exit handler calls this
+    // again once it's over.
+    if self.isFullscreen {
+      return
+    }
+
+    // The view was moved under a different view controller
     if pViewController.parent != nil {
-      if self.isFullscreen {
-        return
-      }
       pViewController.willMove(toParent: nil)
       pViewController.removeFromParent()
     }
