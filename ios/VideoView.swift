@@ -218,9 +218,9 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
    */
   private func attachPlayerViewController() {
     guard let pViewController = self.pViewController,
-      pViewController.parent == nil,
       self.window != nil,
-      let parent = self.reactViewController()
+      let parent = self.reactViewController(),
+      pViewController.parent !== parent
     else {
       return
     }
@@ -234,6 +234,16 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     // These only expect screens or tabs as children
     if parent is UINavigationController || parent is UITabBarController {
       return
+    }
+
+    // The view was moved under a different view controller. Don't reparent while fullscreen is up;
+    // the exit handler calls this again once it's over.
+    if pViewController.parent != nil {
+      if self.isFullscreen {
+        return
+      }
+      pViewController.willMove(toParent: nil)
+      pViewController.removeFromParent()
     }
 
     parent.addChild(pViewController)
@@ -390,6 +400,12 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
           self.destroy()
         }
         return
+      }
+
+      // In case the view moved under a different view controller while fullscreen was up. Also
+      // after AVKit is done with the transition.
+      DispatchQueue.main.async { [weak self] in
+        self?.attachPlayerViewController()
       }
 
       if self.enteredFullScreenMuted {
