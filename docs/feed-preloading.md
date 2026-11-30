@@ -67,8 +67,10 @@ Native also moves each scope's last active URL to the front of that scope's
 queue, if the queue still contains it: the video someone just watched is the
 likeliest to come back (back navigation, a lightbox). It's forgotten once its
 view is scrolled away, so it doesn't hold a slot that the next video ahead
-needs. Being covered, unmounted or having its scope disabled doesn't count as
-scrolled away.
+needs. Only a scroll of the view's own scroll containers counts (Android: a
+container that moved in that pass; iOS: a `contentOffset` change). Being
+covered, unmounted, moved by a screen transition or having its scope disabled
+doesn't count.
 
 Applying the merged queue against the budget:
 

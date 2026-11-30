@@ -178,14 +178,16 @@ class ViewManager: Manager<VideoView> {
         }
       }
     }
+    let scrolled = self.dirtyScrollViews
     self.needsFullPass = false
     self.dirtyScrollViews.removeAll()
     self.dirtyViews.removeAllObjects()
 
-    self.chooseActiveView(from: views)
+    self.chooseActiveView(from: views, scrolled: scrolled)
   }
 
-  private func chooseActiveView(from views: [VideoView]) {
+  /// `scrolled`: the observed scroll views whose content offset changed since the last pass.
+  private func chooseActiveView(from views: [VideoView], scrolled: Set<ObjectIdentifier>) {
     var best: VideoView?
     for view in views where view.isActivationCandidate {
       if view.activationVisibility < ViewManager.activateThreshold {
@@ -214,8 +216,11 @@ class ViewManager: Manager<VideoView> {
         else {
           return
         }
-      } else if current.isActivationCandidate {
-        // Scrolled away rather than covered or unmounted: rank what's ahead normally
+      } else if current.isActivationCandidate
+        && scrolled.contains(where: { self.observedScrollViews[$0]?.views.contains(current) == true })
+      {
+        // Scrolled away rather than covered, unmounted or moved by a screen transition: rank
+        // what's ahead normally
         ScopeRegistry.shared.setLastActiveURL(nil, scope: current.scope)
       }
     }

@@ -238,10 +238,11 @@ class ViewManager {
                     pass.measure(view)
                 }
             }
-            selectActiveView()
+            selectActiveView(moved)
         }
 
-        private fun selectActiveView() {
+        /** [moved]: the scroll containers that scrolled since the last pass. */
+        private fun selectActiveView(moved: Set<View>) {
             var current = currentlyActiveView
             if (current != null && current.isFullscreen) {
                 return
@@ -253,8 +254,13 @@ class ViewManager {
                         current.visibleFraction < DEACTIVATE_FRACTION
                 )
             ) {
-                // Scrolled away rather than covered or unmounted: rank what's ahead normally.
-                if (current in views && current.isShown && PlayerCache.isScopeEnabled(current.scope)) {
+                // Scrolled away rather than covered, unmounted or moved by a screen transition:
+                // rank what's ahead normally.
+                if (current in views &&
+                    current.isShown &&
+                    PlayerCache.isScopeEnabled(current.scope) &&
+                    current.scrollContainers.any { it in moved }
+                ) {
                     PlayerCache.setLastActiveUrl(current.scope, null)
                 }
                 deactivate(current)
