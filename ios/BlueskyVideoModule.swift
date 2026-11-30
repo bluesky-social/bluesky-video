@@ -1,12 +1,24 @@
 import ExpoModulesCore
 import AVKit
 
+struct ActivationInsetsRecord: Record {
+  @Field var top: Double = 0
+  @Field var bottom: Double = 0
+}
+
+struct DebugOverridesRecord: Record {
+  @Field var tier: String?
+  @Field var pressure: String?
+}
+
 public class BlueskyVideoModule: Module {
   private var wasPlayingPlayer: AVPlayer?
   private var mediaServicesResetObserver: NSObjectProtocol?
 
   public func definition() -> ModuleDefinition {
     Name("BlueskyVideo")
+
+    Events("onBudgetChange")
 
     OnCreate {
       AudioManagement.shared.setPlayingVideo(false)
@@ -19,8 +31,11 @@ public class BlueskyVideoModule: Module {
         queue: .main
       ) { _ in
         AudioManagement.shared.onMediaServicesReset()
+        PlayerCache.shared.releaseIdlePlayers()
         ViewManager.shared.reloadAllViews()
       }
+
+      self.startPreloading()
     }
 
     OnDestroy {
@@ -35,20 +50,69 @@ public class BlueskyVideoModule: Module {
       self.wasPlayingPlayer = nil
       wasPlayingPlayer?.play()
       ViewManager.shared.reloadFailedViews(wasPlayingPlayer: wasPlayingPlayer)
+      PlayerCache.shared.enterForeground()
     }
 
     OnAppEntersBackground {
-      PlayerManager.shared.allPlayers().forEach { player in
-        if player.isPlaying {
+      for view in ViewManager.shared.allViews() {
+        if let player = view.player, player.isPlaying {
           player.pause()
           self.wasPlayingPlayer = player
-          return
+          break
         }
       }
+      PlayerCache.shared.enterBackground()
     }
 
     AsyncFunction("updateActiveVideoViewAsync") {
       ViewManager.shared.updateActiveView()
+    }.runOnQueue(.main)
+
+    Function("setPreloadQueue") { (scope: String, urls: [String]) in
+      DispatchQueue.main.async {
+        ScopeRegistry.shared.setQueue(scope: scope, urls: urls)
+        BudgetMonitor.shared.checkAvailableMemory()
+        PlayerCache.shared.reconcile()
+      }
+    }
+
+    Function("setScopeEnabled") { (scope: String, enabled: Bool) in
+      DispatchQueue.main.async {
+        if ScopeRegistry.shared.setEnabled(scope: scope, enabled: enabled) {
+          Log.info("scope \(scope) \(enabled ? "enabled" : "disabled")")
+          ViewManager.shared.scopeEnablementChanged()
+          PlayerCache.shared.reconcile()
+        }
+      }
+    }
+
+    Function("setScopeActivationInsets") { (scope: String, insets: ActivationInsetsRecord) in
+      let top = CGFloat(insets.top)
+      let bottom = CGFloat(insets.bottom)
+      DispatchQueue.main.async {
+        ScopeRegistry.shared.setInsets(scope: scope, top: top, bottom: bottom)
+        ViewManager.shared.updateActiveView()
+      }
+    }
+
+    Function("clearScope") { (scope: String) in
+      DispatchQueue.main.async {
+        ScopeRegistry.shared.clear(scope: scope)
+        ViewManager.shared.scopeEnablementChanged()
+        PlayerCache.shared.reconcile()
+      }
+    }
+
+    AsyncFunction("getPreloadStateAsync") { () -> [String: Any?] in
+      return PlayerCache.shared.stateDictionary()
+    }.runOnQueue(.main)
+
+    Function("setDebugOverrides") { (overrides: DebugOverridesRecord) in
+      let tier = overrides.tier.flatMap { DeviceTier(rawValue: $0) }
+      let pressure = overrides.pressure.flatMap { Pressure(name: $0) }
+      DispatchQueue.main.async {
+        BudgetMonitor.shared.setDebugOverrides(tier: tier, pressure: pressure)
+      }
     }
 
     View(VideoView.self) {
@@ -79,6 +143,10 @@ public class BlueskyVideoModule: Module {
         view.forceTakeover = prop
       }
 
+      Prop("scope") { (view: VideoView, prop: String?) in
+        view.scope = prop ?? ScopeRegistry.defaultScope
+      }
+
       AsyncFunction("togglePlayback") { (view: VideoView) in
         view.togglePlayback()
       }
@@ -90,6 +158,18 @@ public class BlueskyVideoModule: Module {
       AsyncFunction("enterFullscreen") { (view: VideoView, keepDisplayOn: Bool) in
         view.enterFullscreen(keepDisplayOn: keepDisplayOn)
       }
+    }
+  }
+
+  private func startPreloading() {
+    DispatchQueue.main.async { [weak self] in
+      let monitor = BudgetMonitor.shared
+      monitor.addListener { [weak self] snapshot in
+        self?.sendEvent("onBudgetChange", snapshot.dictionary)
+      }
+      monitor.start()
+      // Creates the cache, which follows budget changes from here on
+      _ = PlayerCache.shared
     }
   }
 }

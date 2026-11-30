@@ -10,13 +10,10 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup
-import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.HttpDataSource
-import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -24,12 +21,6 @@ import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 import expo.modules.video.ProgressTracker
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.cancel
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 
 @UnstableApi
@@ -37,19 +28,62 @@ class BlueskyVideoView(
     context: Context,
     appContext: AppContext,
 ) : ExpoView(context, appContext) {
-    private var playerScope: CoroutineScope? = null
-
     private val playerView: PlayerView
-    var player: ExoPlayer? = null
+
+    /**
+     * The player this view shows. It comes from [PlayerCache]: either one that was prepared ahead
+     * of time for this URL, or one built when the view became active.
+     */
+    private var cachedPlayer: CachedPlayer? = null
+    private var playerListener: Player.Listener? = null
+
+    val player: ExoPlayer?
+        get() = cachedPlayer?.player
+
+    internal val hasPlayer: Boolean
+        get() = cachedPlayer != null
 
     private var progressTracker: ProgressTracker? = null
     private var isRecoveringFromBackground = false
     private var savedPosition: Long = 0L
 
     var url: Uri? = null
+        set(value) {
+            if (value == field) {
+                return
+            }
+            field = value
+            onUrlChanged()
+        }
+
+    internal val urlString: String?
+        get() = url?.toString()
+
     var autoplay = false
     var beginMuted = true
     var ignoreAutoplay = false
+
+    /** See `scope` in BlueskyVideo.types.ts. */
+    var scope: String = DEFAULT_SCOPE
+        set(value) {
+            if (value == field) {
+                return
+            }
+            field = value
+            if (isAttachedToWindow) {
+                ViewManager.updateActiveView()
+            }
+        }
+
+    // Activation state, owned by ViewManager.
+
+    internal var visibleFraction = 0f
+    internal var screenTop = 0
+    internal var scrollContainers: List<View> = emptyList()
+
+    /** Tapped or taken over: stays active until it's mostly scrolled away. */
+    internal var isStickyActive = false
+    internal var wantsTakeover = false
 
     var isFullscreen: Boolean = false
         private set(value) {
@@ -87,6 +121,9 @@ class BlueskyVideoView(
 
     private var isLoading: Boolean = false
         set(value) {
+            if (value == field) {
+                return
+            }
             field = value
             onLoadingChange(
                 mapOf(
@@ -115,15 +152,8 @@ class BlueskyVideoView(
     /** The current player has been ready at least once, see `isBuffering`. */
     private var hasBecomeReady = false
 
-    private var isViewActive: Boolean = false
-        set(value) {
-            field = value
-            onActiveChange(
-                mapOf(
-                    "isActive" to value,
-                ),
-            )
-        }
+    var isViewActive: Boolean = false
+        private set
 
     var forceTakeover: Boolean = false
         set(value) {
@@ -133,9 +163,19 @@ class BlueskyVideoView(
 
             field = value
             if (value) {
-                ViewManager.setActiveView(this)
+                ViewManager.requestTakeover(this)
+            } else {
+                wantsTakeover = false
             }
         }
+
+    /** Whether becoming active should get a player going. */
+    private val shouldSetUpWhenActive: Boolean
+        get() = autoplay || forceTakeover || ignoreAutoplay
+
+    /** Whether a ready player should start playing while active. */
+    private val shouldPlayWhenReady: Boolean
+        get() = autoplay || ignoreAutoplay
 
     private val onActiveChange by EventDispatcher()
     private val onLoadingChange by EventDispatcher()
@@ -177,7 +217,7 @@ class BlueskyVideoView(
         // onDetachedFromWindow runs here, and its surfaceDestroyed callback makes a still-live
         // player block the main thread until the playback thread lets go of the surface. This
         // callback is registered before any player's own (they are called in order), so the
-        // player is already released by the time its callback runs.
+        // player is already released or parked by the time its callback runs.
         (playerView.videoSurfaceView as? SurfaceView)?.holder?.addCallback(
             object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {}
@@ -194,7 +234,7 @@ class BlueskyVideoView(
                     // the view is being detached, not because it or the window got hidden. A
                     // hidden view keeps its player, e.g. to resume when the app returns.
                     if (!ViewManager.isAppBackgrounded && isShown && windowVisibility == View.VISIBLE) {
-                        destroy(surfaceIsGoingAway = true)
+                        detachPlayer(surfaceIsGoingAway = true)
                     }
                 }
             },
@@ -203,65 +243,149 @@ class BlueskyVideoView(
 
     // Lifecycle
 
-    private fun setup() {
-        // We shouldn't encounter this scenario, but would rather be safe than sorry here and just
-        // skip setup if we do.
-        if (this.player != null) {
-            return
-        }
+    private fun attachPlayer(cached: CachedPlayer) {
+        val player = cached.player
+        this.cachedPlayer = cached
+        this.hasBecomeReady = player.playbackState == Player.STATE_READY
 
-        this.isLoading = true
-        this.hasBecomeReady = false
+        // Players are silent until an active view unmutes them, like a newly built one.
+        player.volume = 0f
+        player.setHandleAudioBecomingNoisy(false)
 
-        val player = this.createExoPlayer()
-        this.player = player
+        val listener = this.createPlayerListener()
+        player.addListener(listener)
+        this.playerListener = listener
+
         this.playerView.videoSurfaceView?.visibility = View.VISIBLE
         this.playerView.player = player
-
-        val playerScope = CoroutineScope(Job() + Dispatchers.Main)
-        playerScope.launch {
-            val mediaItem = createMediaItem()
-            player.setMediaItem(mediaItem)
-            player.prepare()
-        }
-        this.playerScope = playerScope
     }
 
     /**
-     * `release()` does not wait for the playback thread (see `releaseTimeoutMs` in
-     * `createExoPlayer`), because waiting blocks the main thread for as long as the playback
-     * thread is busy, e.g. creating codecs, which stalled feed scrolling by 40-130 ms per video.
+     * Gives the player back to [PlayerCache], which parks it (paused, keeping its position and
+     * buffer) if its URL is still queued and the budget allows, and releases it otherwise.
+     *
+     * `release()` does not wait for the playback thread (see `setReleaseTimeoutMs` in
+     * [PlayerCache]), because waiting blocks the main thread for as long as the playback thread
+     * is busy, e.g. creating codecs, which stalled feed scrolling by 40-130 ms per video.
      *
      * When the view stays attached, the surface is handed back synchronously first, so a player
-     * created right after this one can attach to the same surface.
+     * created right after this one can attach to the same surface. Parking has to hand the
+     * surface back synchronously too, but a paused player's playback thread has little to do.
      */
-    private fun destroy(surfaceIsGoingAway: Boolean = false) {
-        val player = this.player ?: return
+    internal fun detachPlayer(
+        surfaceIsGoingAway: Boolean = false,
+        allowPark: Boolean = true,
+    ) {
+        val cached = this.stopUsingPlayer() ?: return
+        val player = cached.player
 
-        this.isLoading = false
-        this.isBuffering = false
-        this.ignoreAutoplay = false
-
-        this.pause()
-
-        // An unmuted player holds audio focus, which has to be given back (as on iOS) so other
-        // apps can resume.
-        if (player.volume > 0f) {
-            BlueskyVideoModule.audioFocusManager.abandonAudioFocus()
+        if (allowPark && PlayerCache.shouldKeep(cached, this)) {
+            this.playerView.player = null
+            if (!surfaceIsGoingAway) {
+                this.playerView.videoSurfaceView?.visibility = View.GONE
+            }
+            PlayerCache.park(cached)
+            return
         }
 
         if (!surfaceIsGoingAway) {
             player.clearVideoSurface()
         }
-        player.release()
-        this.player = null
+        PlayerCache.release(cached)
         this.playerView.player = null
-        this.playerScope?.cancel()
-        this.playerScope = null
         if (!surfaceIsGoingAway) {
             // Hiding the surface runs the surfaceDestroyed callback from init, which is a no-op
             // now that there is no player.
             this.playerView.videoSurfaceView?.visibility = View.GONE
+        }
+    }
+
+    /** Another view showing this URL became active and takes the player, see [PlayerCache.claim]. */
+    internal fun handOverPlayer() {
+        this.stopUsingPlayer() ?: return
+        this.playerView.player = null
+        this.playerView.videoSurfaceView?.visibility = View.GONE
+    }
+
+    private fun stopUsingPlayer(): CachedPlayer? {
+        val cached = this.cachedPlayer ?: return null
+        val player = cached.player
+
+        this.isLoading = false
+        this.isBuffering = false
+        this.ignoreAutoplay = false
+
+        // Inactive views give back players they never played, which isn't worth an event.
+        if (this.isPlaying) {
+            this.pause()
+        } else {
+            player.pause()
+        }
+        this.silence(player)
+        this.removeProgressTracker()
+        this.playerListener?.let { player.removeListener(it) }
+        this.playerListener = null
+        this.cachedPlayer = null
+        return cached
+    }
+
+    /** The cache evicted this view's player, or it failed while nobody was watching. */
+    internal fun dropPlayer() {
+        this.detachPlayer(allowPark = false)
+        if (this.isViewActive && this.shouldSetUpWhenActive) {
+            ViewManager.requestColdStart(this, immediate = false)
+        }
+    }
+
+    /** A prepared player for this view's URL turned up after the view attached. */
+    internal fun adoptPlayer(cached: CachedPlayer) {
+        if (this.cachedPlayer != null) {
+            return
+        }
+        this.attachPlayer(cached)
+        if (this.isViewActive) {
+            ViewManager.cancelColdStart(this)
+            this.startPlaybackIfNeeded()
+        }
+    }
+
+    /** Called by ViewManager once the active view should get a player built from scratch. */
+    internal fun startColdPlayer() {
+        if (this.cachedPlayer != null || this.url == null || !this.isViewActive) {
+            return
+        }
+        // A prepared player may have turned up while we waited for scrolling to settle.
+        val cached = PlayerCache.claim(this, takeFromInactive = true) ?: PlayerCache.createForView(this) ?: return
+        this.attachPlayer(cached)
+        this.isLoading = true
+        this.startPlaybackIfNeeded()
+    }
+
+    private fun startPlaybackIfNeeded() {
+        if (!this.shouldPlayWhenReady) {
+            return
+        }
+        if (this.hasBecomeReady) {
+            this.isLoading = false
+            this.play()
+            if (!this.beginMuted) {
+                this.unmute()
+            }
+        } else {
+            // The player listener starts playback once the player is ready.
+            this.isLoading = true
+        }
+    }
+
+    private fun onUrlChanged() {
+        val cached = this.cachedPlayer
+        if (cached != null && cached.url != this.urlString) {
+            ViewManager.onViewUrlChanged(this)
+            this.detachPlayer()
+        }
+        if (this.isAttachedToWindow && this.cachedPlayer == null) {
+            PlayerCache.claim(this)?.let { this.attachPlayer(it) }
+            ViewManager.updateActiveView()
         }
     }
 
@@ -316,13 +440,36 @@ class BlueskyVideoView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        PlayerCache.initialize(context)
         ViewManager.addView(this)
+        // Show a prepared or parked player for this URL right away, paused.
+        if (this.cachedPlayer == null) {
+            PlayerCache.claim(this)?.let { this.attachPlayer(it) }
+        }
+        if (this.forceTakeover) {
+            ViewManager.requestTakeover(this)
+        }
+    }
+
+    override fun onSizeChanged(
+        w: Int,
+        h: Int,
+        oldw: Int,
+        oldh: Int,
+    ) {
+        super.onSizeChanged(w, h, oldw, oldh)
+        // Views are often attached before React Native lays them out.
+        if (this.isAttachedToWindow) {
+            ViewManager.updateActiveView()
+        }
     }
 
     override fun onDetachedFromWindow() {
-        // The player is normally released already, by the surfaceDestroyed callback set up in init.
+        // The player is normally given back already, by the surfaceDestroyed callback set up in
+        // init.
         ViewManager.removeView(this)
-        this.destroy(surfaceIsGoingAway = true)
+        this.isViewActive = false
+        this.detachPlayer(surfaceIsGoingAway = true)
         super.onDetachedFromWindow()
     }
 
@@ -346,14 +493,18 @@ class BlueskyVideoView(
     fun togglePlayback() {
         if (this.isPlaying) {
             this.pause()
+            return
+        }
+        if (ViewManager.getActiveView() !== this) {
+            // Tap override: this view becomes active (and stays so while it's on screen), using
+            // its prepared player if it has one.
+            this.ignoreAutoplay = true
+            ViewManager.setActiveView(this)
+        } else if (this.player == null) {
+            this.ignoreAutoplay = true
+            ViewManager.requestColdStart(this, immediate = true)
         } else {
-            if (this.player == null) {
-                ViewManager.setActiveView(this)
-                this.ignoreAutoplay = true
-                this.setup()
-            } else {
-                this.play()
-            }
+            this.play()
         }
     }
 
@@ -371,6 +522,19 @@ class BlueskyVideoView(
         // videos keep playing, since they make no sound either way.
         this.player?.setHandleAudioBecomingNoisy(true)
         this.isMuted = false
+    }
+
+    /**
+     * Mutes a player this view stops watching without reporting it, as if it were destroyed.
+     * An unmuted player holds audio focus, which has to be given back (as on iOS) so other apps
+     * can resume.
+     */
+    private fun silence(player: ExoPlayer) {
+        if (player.volume > 0f) {
+            BlueskyVideoModule.audioFocusManager.abandonAudioFocus()
+        }
+        player.volume = 0f
+        player.setHandleAudioBecomingNoisy(false)
     }
 
     /**
@@ -437,27 +601,72 @@ class BlueskyVideoView(
         if (this.player?.isPlaying == true) {
             this.addProgressTracker()
         }
+
+        ViewManager.updateActiveView()
     }
 
     // Visibility
 
+    /**
+     * Called by ViewManager. Deactivation pauses right away and keeps the player only if the
+     * cache wants it (its URL is queued within budget); otherwise it's released, as before
+     * preloading.
+     */
     fun setIsCurrentlyActive(isActive: Boolean): Boolean {
         if (this.isFullscreen) {
             return false
         }
 
-        this.isViewActive = isActive
         if (isActive) {
-            if (this.autoplay || this.forceTakeover) {
-                this.setup()
+            // A prepared player that failed is about to be dropped by PlayerCache; don't wait.
+            if (this.cachedPlayer?.player?.playerError != null) {
+                this.detachPlayer(allowPark = false)
+            }
+            if (this.cachedPlayer == null) {
+                PlayerCache.claim(this, takeFromInactive = true)?.let { this.attachPlayer(it) }
+            }
+            val wasPrepared = this.cachedPlayer != null
+            PlayerCache.recordActivation(wasPrepared)
+            this.isViewActive = true
+            this.onActiveChange(
+                mapOf(
+                    "isActive" to true,
+                    "wasPrepared" to wasPrepared,
+                ),
+            )
+
+            if (wasPrepared) {
+                if (this.shouldSetUpWhenActive) {
+                    this.startPlaybackIfNeeded()
+                }
+            } else if (this.shouldSetUpWhenActive) {
+                // Built right away when not scrolling, otherwise once the view settles. The
+                // thumbnail shows in the meantime.
+                ViewManager.requestColdStart(this, immediate = this.ignoreAutoplay)
             }
         } else {
-            this.destroy()
+            this.isViewActive = false
+            this.onActiveChange(
+                mapOf(
+                    "isActive" to false,
+                ),
+            )
+            ViewManager.cancelColdStart(this)
+
+            val cached = this.cachedPlayer
+            if (cached != null) {
+                this.isLoading = false
+                this.isBuffering = false
+                this.ignoreAutoplay = false
+                this.pause()
+                this.silence(cached.player)
+                if (!PlayerCache.shouldKeep(cached, this)) {
+                    this.detachPlayer(allowPark = false)
+                }
+            }
         }
         return true
     }
-
-    // Visibility
 
     fun getPositionOnScreen(): Rect? {
         if (!this.isShown) {
@@ -474,132 +683,79 @@ class BlueskyVideoView(
         )
     }
 
-    fun isViewableEnough(): Boolean {
-        if (!this.isShown) {
-            return false
-        }
-        // Clipped by every ancestor, so a view on an adjacent (attached but
-        // offscreen) pager page counts as not visible.
-        val visibleRect = Rect()
-        if (!this.getGlobalVisibleRect(visibleRect)) {
-            return false
-        }
-        val visibleArea = visibleRect.width() * visibleRect.height()
-        val totalArea = this.width * this.height
-        return totalArea > 0 && visibleArea >= 0.5 * totalArea
-    }
-
     // Setup helpers
 
-    private suspend fun createMediaItem(): MediaItem =
-        withContext(Dispatchers.IO) {
-            MediaItem
-                .Builder()
-                .setUri(url.toString())
-                .build()
-        }
-
-    private fun createExoPlayer(): ExoPlayer =
-        ExoPlayer
-            .Builder(
-                context,
-                // Try another decoder (e.g. a software one) when the preferred one fails to
-                // initialize, which happens on devices that run out of hardware decoder instances.
-                DefaultRenderersFactory(context).setEnableDecoderFallback(true),
-            ).apply {
-                setLooper(context.mainLooper)
-                setLoadControl(createLoadControl())
-                // Make release() asynchronous, see destroy().
-                setReleaseTimeoutMs(0)
-                setSeekForwardIncrementMs(5000)
-                setSeekBackIncrementMs(5000)
-            }.build()
-            .apply {
-                repeatMode = ExoPlayer.REPEAT_MODE_ALL
-                playWhenReady = false
-                volume = 0f
-                addListener(
-                    object : Player.Listener {
-                        override fun onPlaybackStateChanged(playbackState: Int) {
-                            super.onPlaybackStateChanged(playbackState)
-                            when (playbackState) {
-                                ExoPlayer.STATE_READY -> {
-                                    val view = this@BlueskyVideoView
-                                    view.hasBecomeReady = true
-                                    if (!view.isRecoveringFromBackground && (view.autoplay || view.ignoreAutoplay)) {
-                                        view.isLoading = false
-                                        view.play()
-                                        if (!view.beginMuted) {
-                                            view.unmute()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        override fun onEvents(
-                            player: Player,
-                            events: Player.Events,
-                        ) {
-                            if (events.containsAny(
-                                    Player.EVENT_PLAYBACK_STATE_CHANGED,
-                                    Player.EVENT_PLAY_WHEN_READY_CHANGED,
-                                )
-                            ) {
-                                val view = this@BlueskyVideoView
-                                view.isBuffering = view.hasBecomeReady &&
-                                    player.playWhenReady &&
-                                    player.playbackState == Player.STATE_BUFFERING
-                            }
-                        }
-
-                        override fun onIsPlayingChanged(isPlaying: Boolean) {
-                            val view = this@BlueskyVideoView
-                            if (view.isPlaying != isPlaying) {
-                                view.isPlaying = isPlaying
-                            }
-                            if (isPlaying) {
-                                view.addProgressTracker()
-                            } else {
-                                view.removeProgressTracker()
-                            }
-                        }
-
-                        override fun onPlayerError(error: PlaybackException) {
-                            val view = this@BlueskyVideoView
+    private fun createPlayerListener(): Player.Listener =
+        object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                super.onPlaybackStateChanged(playbackState)
+                when (playbackState) {
+                    ExoPlayer.STATE_READY -> {
+                        val view = this@BlueskyVideoView
+                        view.hasBecomeReady = true
+                        // Prepared players become ready while their view isn't active; only the
+                        // active one plays.
+                        if (!view.isRecoveringFromBackground && view.isViewActive && view.shouldPlayWhenReady) {
                             view.isLoading = false
-                            view.onError(
-                                buildMap {
-                                    put("error", "Failed to load video")
-                                    error.message?.let { put("errorDescription", it) }
-                                    put("errorCode", error.errorCode)
-                                    put("errorCodeName", error.errorCodeName)
-                                    // ERROR_CODE_IO_BAD_HTTP_STATUS doesn't say which status
-                                    (error.cause as? HttpDataSource.InvalidResponseCodeException)?.let {
-                                        put("httpResponseCode", it.responseCode)
-                                    }
-                                },
-                            )
+                            view.play()
+                            if (!view.beginMuted) {
+                                view.unmute()
+                            }
+                        }
+                    }
+                }
+            }
+
+            override fun onEvents(
+                player: Player,
+                events: Player.Events,
+            ) {
+                if (events.containsAny(
+                        Player.EVENT_PLAYBACK_STATE_CHANGED,
+                        Player.EVENT_PLAY_WHEN_READY_CHANGED,
+                    )
+                ) {
+                    val view = this@BlueskyVideoView
+                    view.isBuffering = view.hasBecomeReady &&
+                        player.playWhenReady &&
+                        player.playbackState == Player.STATE_BUFFERING
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                val view = this@BlueskyVideoView
+                if (view.isPlaying != isPlaying) {
+                    view.isPlaying = isPlaying
+                }
+                if (isPlaying) {
+                    view.addProgressTracker()
+                } else {
+                    view.removeProgressTracker()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val view = this@BlueskyVideoView
+                // A player failing before its view is active (e.g. a prepared one) is handled
+                // quietly by PlayerCache; the view gets a fresh one if it becomes active.
+                if (!ViewManager.isPinned(view)) {
+                    return
+                }
+                view.isLoading = false
+                view.onError(
+                    buildMap {
+                        put("error", "Failed to load video")
+                        error.message?.let { put("errorDescription", it) }
+                        put("errorCode", error.errorCode)
+                        put("errorCodeName", error.errorCodeName)
+                        // ERROR_CODE_IO_BAD_HTTP_STATUS doesn't say which status
+                        (error.cause as? HttpDataSource.InvalidResponseCodeException)?.let {
+                            put("httpResponseCode", it.responseCode)
                         }
                     },
                 )
             }
-
-    /**
-     * ExoPlayer's default buffers 50 s ahead, which downloads most of every video that becomes
-     * active in a feed. iOS stops at 5 s (`preferredForwardBufferDuration`), but adaptive track
-     * selection only switches to a higher quality with at least 10 s buffered, so keep a bit more
-     * than that.
-     */
-    private fun createLoadControl(): DefaultLoadControl =
-        DefaultLoadControl
-            .Builder()
-            .setBufferDurationsMs(
-                TARGET_BUFFER_MS,
-                TARGET_BUFFER_MS,
-                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_MS,
-                DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
-            ).build()
+        }
 
     private fun addProgressTracker() {
         // Remove any existing tracker first to prevent multiple timers
@@ -635,7 +791,7 @@ class BlueskyVideoView(
         post(mLayoutRunnable)
     }
 
-    private companion object {
-        const val TARGET_BUFFER_MS = 15_000
+    companion object {
+        const val DEFAULT_SCOPE = "default"
     }
 }

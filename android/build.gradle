@@ -45,6 +45,9 @@ android {
 
 dependencies {
     implementation 'androidx.appcompat:appcompat:1.7.0'
+  // To observe RecyclerView scrolling (e.g. ViewPager2 pages). media3-ui already depends on this
+  // version, so it adds nothing to the app.
+  implementation 'androidx.recyclerview:recyclerview:1.3.0'
 
   // Keep this in sync with the version in `expo-video`.
   def androidxMedia3Version = "1.9.0"

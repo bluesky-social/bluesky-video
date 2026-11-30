@@ -1,24 +1,65 @@
 import AVFoundation
+import AVKit
 import ExpoModulesCore
 
+/// Renders the inline (feed) video. A bare AVPlayerLayer-backed view is far cheaper to attach a
+/// player to than AVPlayerViewController, whose view hierarchy is created, laid out and drawn
+/// even with its controls hidden, which matters now that views pick up cached players while the
+/// user scrolls.
+private class PlayerLayerView: UIView {
+  override class var layerClass: AnyClass {
+    return AVPlayerLayer.self
+  }
+
+  var playerLayer: AVPlayerLayer {
+    // swiftlint:disable:next force_cast
+    return layer as! AVPlayerLayer
+  }
+}
+
 class VideoView: ExpoView, AVPlayerViewControllerDelegate {
+  private let playerLayerView = PlayerLayerView()
+  /// Only exists while presenting fullscreen, see `enterFullscreen`.
   private var pViewController: AVPlayerViewController?
-  private var player: AVPlayer?
+  private(set) var player: AVPlayer?
+  /// The URL `player` plays, which lags behind `url` while the prop changes.
+  private(set) var playerURL: URL?
+  private var playerItem: AVPlayerItem?
+  /// The player came from the cache (prepared or parked) rather than being built for this view.
+  private var playerWasPrepared = false
+  /// A prepared player already failed for this URL and was replaced by a normal one.
+  private var didRetryPreparedFailure = false
   private var periodicTimeObserver: Any?
+  private var timeControlStatusObservation: NSKeyValueObservation?
+  private var itemObservations: [NSKeyValueObservation] = []
+  private var itemNotificationObservers: [NSObjectProtocol] = []
+  /// A cold player build is waiting for scrolling to settle.
+  private var isColdStartPending = false
+
+  // activation state, owned by ViewManager
+  weak var nearestScrollView: UIScrollView?
+  var isActivationCandidate = false
+  var activationVisibility: CGFloat = 0
+  var activationMinY: CGFloat = 0
+  var isActivationSticky = false
 
   // props
   var autoplay: Bool = true
   var beginMuted = true
+  var scope: String = ScopeRegistry.defaultScope {
+    didSet {
+      if scope != oldValue && self.window != nil {
+        ViewManager.shared.markDirty(self)
+        PlayerCache.shared.scheduleReconcile()
+      }
+    }
+  }
   var url: URL? {
     didSet {
-      if url == nil || url == oldValue {
+      if url == oldValue {
         return
       }
-
-      if self.isViewActive {
-        self.destroy()
-        self.setup()
-      }
+      self.urlDidChange()
     }
   }
 
@@ -59,16 +100,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     }
   }
 
-  private var isViewActive: Bool = false {
-    didSet {
-      if isViewActive == oldValue {
-        return
-      }
-      self.onActiveChange([
-        "isActive": isViewActive
-      ])
-    }
-  }
+  private(set) var isViewActive: Bool = false
 
   private var isFullscreen: Bool = false {
     didSet {
@@ -85,15 +117,25 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     }
   }
 
+  var isFullscreenPresented: Bool {
+    return self.isFullscreen
+  }
+
   var forceTakeover: Bool = false {
     didSet {
       if forceTakeover == oldValue {
         return
       }
-      if forceTakeover {
+      if forceTakeover && self.window != nil {
         ViewManager.shared.setActiveView(self)
       }
     }
+  }
+
+  /// Holds a player without being the active (or fullscreen) view. These count against the
+  /// preload budget.
+  var holdsInactivePlayer: Bool {
+    return self.player != nil && !self.isViewActive && !self.isFullscreen
   }
 
   // event handlers
@@ -109,89 +151,202 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   private var enteredFullScreenMuted = true
   private var enteredFullScreenWithIdleTimerDisabled = false
   private var ignoreAutoplay = false
-  private var isDestroyed = true
 
   /// The item reported a playback stall and hasn't buffered enough to continue yet.
   private var isStalled = false
   /// The item failed while the app was in the background, see `reloadIfFailed`.
   private var needsReloadOnForeground = false
-  private var timeControlStatusObservation: NSKeyValueObservation?
-  private var likelyToKeepUpObservation: NSKeyValueObservation?
 
   required init(appContext: AppContext? = nil) {
-    self.pViewController = AVPlayerViewController()
     super.init(appContext: appContext)
     self.clipsToBounds = true
+
+    self.playerLayerView.frame = self.bounds
+    self.playerLayerView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+    self.playerLayerView.backgroundColor = .clear
+    self.playerLayerView.isUserInteractionEnabled = false
+    self.playerLayerView.playerLayer.videoGravity = .resizeAspectFill
+    self.addSubview(self.playerLayerView)
   }
 
   // MARK: - lifecycle
 
-  private func setup() {
-    guard let url = url, self.player == nil else {
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+
+    if self.window != nil {
+      ViewManager.shared.add(self)
+      // Show the first frame (or where a parked player left off) straight away
+      self.takeCachedPlayer()
+      if self.forceTakeover {
+        ViewManager.shared.setActiveView(self)
+      }
+    } else {
+      // Ignore anything that happens while fullscreen, the view is expected to unmount here.
+      // The fullscreen delegate cleans up once fullscreen ends.
+      if self.isFullscreen {
+        return
+      }
+      self.didLeaveWindow()
+    }
+  }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    if self.window != nil {
+      ViewManager.shared.markDirty(self)
+    }
+  }
+
+  private func didLeaveWindow() {
+    ViewManager.shared.remove(self)
+    self.isColdStartPending = false
+    self.releasePlayer(failed: false)
+  }
+
+  private func urlDidChange() {
+    self.didRetryPreparedFailure = false
+    self.isColdStartPending = false
+    if self.player != nil {
+      self.releasePlayer(failed: false)
+    }
+
+    if self.isViewActive {
+      self.takeCachedPlayer(fromInactiveView: true)
+      self.startActivePlayback(immediate: false)
+    } else {
+      self.takeCachedPlayer()
+    }
+
+    if self.window != nil {
+      ViewManager.shared.markDirty(self)
+      PlayerCache.shared.scheduleReconcile()
+    }
+  }
+
+  /// Takes the cache's prepared or parked player for our URL, if nobody else is using it. An active
+  /// view also takes it from an inactive view holding it.
+  private func takeCachedPlayer(fromInactiveView: Bool = false) {
+    guard let url = self.url, self.player == nil, self.window != nil else {
+      return
+    }
+    if let player = PlayerCache.shared.checkout(
+      url: url, for: self, takeFromInactiveView: fromInactiveView)
+    {
+      self.attach(player: player, url: url, wasPrepared: true)
+    }
+  }
+
+  /// Builds a player from scratch for the active view, using the prefetched asset if there is one.
+  private func coldStart() {
+    guard let url = self.url, self.player == nil, self.isViewActive else {
       return
     }
 
-    self.isDestroyed = false
-    self.isLoading = true
-
-    // Setup the view controller
-    let pViewController = AVPlayerViewController()
-    pViewController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-    pViewController.view.backgroundColor = .clear
-    pViewController.view.frame = self.frame
-    pViewController.showsPlaybackControls = false
-    pViewController.delegate = self
-    pViewController.videoGravity = .resizeAspectFill
-    if #available(iOS 16.0, *) {
-      pViewController.allowsVideoFrameAnalysis = false
+    // Something may have been prepared since we asked
+    self.takeCachedPlayer(fromInactiveView: true)
+    if self.player != nil {
+      self.playIfReady()
+      return
     }
 
-    // Recycle the current player if there is one
-    if let currentPlayer = self.player {
-      PlayerManager.shared.recyclePlayer(currentPlayer)
+    let player = PlayerCache.shared.makeColdPlayer(url: url, for: self)
+    self.attach(player: player, url: url, wasPrepared: false)
+
+    if let asset = PlayerCache.shared.loadedAsset(for: url) {
+      let item = AVPlayerItem(asset: asset)
+      item.preferredForwardBufferDuration = PlayerCache.activeForwardBufferSeconds
+      player.replaceCurrentItem(with: item)
+      self.observe(item: item)
+      return
     }
 
-    // Get a new player to use
-    let player = PlayerManager.shared.dequeuePlayer()
+    // Creating the item can block, so keep it off the main thread
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      let item = AVPlayerItem(url: url)
+      item.preferredForwardBufferDuration = PlayerCache.activeForwardBufferSeconds
 
-    // Add observers to the player
+      DispatchQueue.main.async {
+        guard let self = self, self.player === player, player.currentItem == nil else {
+          return
+        }
+        player.replaceCurrentItem(with: item)
+        self.observe(item: item)
+      }
+    }
+  }
+
+  /// Builds the player once scrolling settles: blocks scheduled for the default run loop mode
+  /// don't run while a scroll view is tracking or decelerating.
+  private func scheduleColdStart() {
+    if self.isColdStartPending {
+      return
+    }
+    self.isColdStartPending = true
+    RunLoop.main.perform(inModes: [.default]) { [weak self] in
+      guard let self = self, self.isColdStartPending else {
+        return
+      }
+      self.isColdStartPending = false
+      self.coldStart()
+    }
+    // Blocks added this way don't wake the run loop on their own
+    CFRunLoopWakeUp(CFRunLoopGetMain())
+  }
+
+  private func attach(player: AVPlayer, url: URL, wasPrepared: Bool) {
+    self.player = player
+    self.playerURL = url
+    self.playerWasPrepared = wasPrepared
+    self.playerLayerView.playerLayer.player = player
+
     self.periodicTimeObserver = self.createPeriodicTimeObserver(player)
     self.timeControlStatusObservation = player.observe(\.timeControlStatus) { [weak self] _, _ in
       self?.syncPlaybackStateOnMain()
     }
 
-    pViewController.player = player
-    self.addSubview(pViewController.view)
-
-    self.pViewController = pViewController
-    self.player = player
-
-    // Get the player item and add it to the player
-    DispatchQueue.global(qos: .background).async { [weak self] in
-      let playerItem = AVPlayerItem(url: url)
-      playerItem.preferredForwardBufferDuration = 5
-
-      DispatchQueue.main.async {
-        self?.player?.replaceCurrentItem(with: playerItem)
-        self?.addObserversToPlayerItem(playerItem)
-      }
+    if let item = player.currentItem {
+      self.observe(item: item)
     }
   }
 
-  private func destroy() {
-    self.isDestroyed = true
-
-    guard let player = self.player else {
+  /// Lets go of the player: the cache parks it if it's still queued, otherwise it's released.
+  func releasePlayer(failed: Bool) {
+    guard let detached = self.detachPlayer() else {
       return
     }
+    if let url = detached.url {
+      PlayerCache.shared.checkin(player: detached.player, url: url, failed: failed)
+    } else {
+      detached.player.replaceCurrentItem(with: nil)
+    }
+  }
+
+  /// Another view showing our URL became active and takes the player, see `PlayerCache.checkout`.
+  func handOverPlayer() {
+    self.detachPlayer()?.player.isMuted = true
+  }
+
+  /// Stops showing and following the player without giving it back to anyone.
+  @discardableResult
+  private func detachPlayer() -> (player: AVPlayer, url: URL?)? {
+    guard let player = self.player else {
+      return nil
+    }
+    let url = self.playerURL
 
     self.ignoreAutoplay = false
     self.isStalled = false
     self.needsReloadOnForeground = false
 
-    // Stop following the player before it goes back to the pool, where it's paused and reused
+    // Stop following the player before pausing it, which would otherwise report back to us
     self.timeControlStatusObservation?.invalidate()
     self.timeControlStatusObservation = nil
+    if let periodicTimeObserver = self.periodicTimeObserver {
+      player.removeTimeObserver(periodicTimeObserver)
+      self.periodicTimeObserver = nil
+    }
+    self.stopObservingItem()
 
     // An unmuted player holds audio focus, so it has to be released (and other apps notified) when
     // the player goes away, otherwise their audio never resumes.
@@ -202,48 +357,27 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     self.isLoading = false
     self.isBuffering = false
 
-    // Remove period time observer and nil it
-    if let periodicTimeObserver = self.periodicTimeObserver {
-      self.player?.removeTimeObserver(periodicTimeObserver)
-      self.periodicTimeObserver = nil
-    }
-
-    // Remove any observers from the player item and nil the item
-    if let playerItem = self.player?.currentItem {
-      removeObserversFromPlayerItem(playerItem)
-    }
-
-    // Recycle the player and nil the player
-    PlayerManager.shared.recyclePlayer(player)
+    self.playerLayerView.playerLayer.player = nil
+    self.removeFullscreenController()
     self.player = nil
+    self.playerURL = nil
+    self.playerWasPrepared = false
 
     if heldAudioFocus {
       AudioManagement.shared.setPlayingVideo(false)
     }
-
-    // Remove the player from the controller
-    self.pViewController?.player = nil
-
-    // Remove the view controller
-    self.pViewController?.view.removeFromSuperview()
-    self.pViewController?.removeFromParent()
-    self.pViewController = nil
+    return (player, url)
   }
 
-  override func didMoveToWindow() {
-    ViewManager.shared.add(self)
-  }
-
-  override func willMove(toWindow newWindow: UIWindow?) {
-    // Ignore anything that happens whenever we enter fullscreen. It's expected that the view will unmount here
-    if self.isFullscreen {
+  /// Tears down the controller created for fullscreen, if any.
+  private func removeFullscreenController() {
+    guard let pViewController = self.pViewController else {
       return
     }
-
-    if newWindow == nil {
-      ViewManager.shared.remove(self)
-      self.destroy()
-    }
+    pViewController.player = nil
+    pViewController.view.removeFromSuperview()
+    pViewController.removeFromParent()
+    self.pViewController = nil
   }
 
   // MARK: - observers
@@ -278,7 +412,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   /// player instead of only our own `play()` and `pause()` calls. This reads the player's current
   /// state rather than the KVO change, so a late callback can't apply a stale value.
   private func syncPlaybackState() {
-    guard let player = self.player, !self.isDestroyed else {
+    guard let player = self.player else {
       return
     }
 
@@ -318,56 +452,70 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     return item.duration.seconds - item.currentTime().seconds < 0.1
   }
 
-  override func observeValue(
-    forKeyPath keyPath: String?,
-    of object: Any?,
-    change: [NSKeyValueChangeKey: Any]?,
-    context: UnsafeMutableRawPointer?
-  ) {
-
-    // This shouldn't happen, but just guard nil values
-    guard let player = self.player,
-      let playerItem = player.currentItem
-    else {
+  private func itemStatusChanged(_ item: AVPlayerItem) {
+    guard item === self.playerItem, self.player != nil else {
       return
     }
 
-    // status changes for the player item, i.e. for loading
-    if keyPath == "status" {
-      if playerItem.status == AVPlayerItem.Status.readyToPlay {
-        self.isLoading = false
-        if self.autoplay || self.ignoreAutoplay {
-          self.play()
+    switch item.status {
+    case .readyToPlay:
+      self.playIfReady()
+    case .failed:
+      self.itemFailed(item)
+    default:
+      break
+    }
+  }
 
-          if !self.beginMuted {
-            self.unmute()
-          }
-        }
-      }
-      if playerItem.status == AVPlayerItem.Status.failed {
-        self.isLoading = false
+  private func itemFailed(_ item: AVPlayerItem) {
+    guard let url = self.playerURL else {
+      return
+    }
+    self.isLoading = false
 
-        // iOS can tear down the decoding pipeline of a backgrounded app, failing the item. That
-        // isn't the video's fault, so reload it when the app comes back instead of reporting it.
-        if UIApplication.shared.applicationState == .background {
-          self.needsReloadOnForeground = true
-          return
-        }
+    // Held for preloading, not playing: never an onError. The cache won't prepare this URL again,
+    // so it gets a normal player if it becomes active.
+    if !self.isViewActive && !self.isFullscreen {
+      PlayerCache.shared.reportPreparedFailure(
+        url: url, error: item.error, preparedCount: PlayerCache.shared.nonActivePlayerCount())
+      self.releasePlayer(failed: true)
+      return
+    }
 
-        var event: [String: Any] = ["error": "Failed to load video"]
-        if let error = playerItem.error as NSError? {
-          event["errorDescription"] = error.localizedDescription
-          event["errorDomain"] = error.domain
-          event["errorCode"] = error.code
-          // AVFoundation usually reports a generic -11800 and keeps the real cause here
-          if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
-            event["underlyingErrorDomain"] = underlying.domain
-            event["underlyingErrorCode"] = underlying.code
-          }
-        }
-        self.onError(event)
+    // iOS can tear down the decoding pipeline of a backgrounded app, failing the item. That
+    // isn't the video's fault, so reload it when the app comes back instead of reporting it.
+    if UIApplication.shared.applicationState == .background {
+      self.needsReloadOnForeground = true
+      return
+    }
+
+    // A preloaded player can fail once it starts decoding, e.g. if the device ran out of
+    // decoders. Retry once with a normal player before reporting anything.
+    if self.playerWasPrepared && !self.didRetryPreparedFailure {
+      self.didRetryPreparedFailure = true
+      let others = PlayerCache.shared.nonActivePlayerCount()
+      PlayerCache.shared.reportPreparedFailure(
+        url: url, error: item.error, preparedCount: others > 0 ? others : nil)
+      let resume = self.autoplay || self.ignoreAutoplay
+      self.releasePlayer(failed: true)
+      self.ignoreAutoplay = resume
+      self.isLoading = true
+      self.coldStart()
+      return
+    }
+
+    var event: [String: Any] = ["error": "Failed to load video"]
+    if let error = item.error as NSError? {
+      event["errorDescription"] = error.localizedDescription
+      event["errorDomain"] = error.domain
+      event["errorCode"] = error.code
+      // AVFoundation usually reports a generic -11800 and keeps the real cause here
+      if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+        event["underlyingErrorDomain"] = underlying.domain
+        event["underlyingErrorCode"] = underlying.code
       }
     }
+    self.onError(event)
   }
 
   func createPeriodicTimeObserver(_ player: AVPlayer) -> Any? {
@@ -395,42 +543,53 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     }
   }
 
-  func addObserversToPlayerItem(_ playerItem: AVPlayerItem) {
-    if self.isDestroyed {
-      return
-    }
+  private func observe(item: AVPlayerItem) {
+    self.stopObservingItem()
+    self.playerItem = item
+    self.applyPlaybackSettings()
 
-    NotificationCenter.default.addObserver(
+    let center = NotificationCenter.default
+    center.addObserver(
       self,
       selector: #selector(playerDidFinishPlaying),
       name: .AVPlayerItemDidPlayToEndTime,
-      object: playerItem)
-    NotificationCenter.default.addObserver(
+      object: item)
+    center.addObserver(
       self,
       selector: #selector(playerItemPlaybackStalled),
       name: .AVPlayerItemPlaybackStalled,
-      object: playerItem)
-    playerItem.addObserver(self, forKeyPath: "status", options: [.old, .new], context: nil)
-    self.likelyToKeepUpObservation = playerItem.observe(\.isPlaybackLikelyToKeepUp) {
-      [weak self] _, _ in
-      self?.syncPlaybackStateOnMain()
-    }
+      object: item)
+
+    // `.initial` covers prepared items that are already ready (or failed). Always hop, so the
+    // handler never runs in the middle of attaching a player or activating.
+    self.itemObservations = [
+      item.observe(\.status, options: [.initial]) { [weak self] item, _ in
+        DispatchQueue.main.async {
+          self?.itemStatusChanged(item)
+        }
+      },
+      item.observe(\.isPlaybackLikelyToKeepUp) { [weak self] _, _ in
+        self?.syncPlaybackStateOnMain()
+      },
+    ]
   }
 
-  func removeObserversFromPlayerItem(_ playerItem: AVPlayerItem) {
-    NotificationCenter.default.removeObserver(
-      self, name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
-    NotificationCenter.default.removeObserver(
-      self, name: .AVPlayerItemPlaybackStalled, object: playerItem)
-    playerItem.removeObserver(self, forKeyPath: "status")
-    self.likelyToKeepUpObservation?.invalidate()
-    self.likelyToKeepUpObservation = nil
+  private func stopObservingItem() {
+    guard let item = self.playerItem else {
+      return
+    }
+    let center = NotificationCenter.default
+    center.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: item)
+    center.removeObserver(self, name: .AVPlayerItemPlaybackStalled, object: item)
+    self.itemObservations.forEach { $0.invalidate() }
+    self.itemObservations = []
+    self.playerItem = nil
   }
 
   // MARK: - recovery
 
-  /// Called when the app returns to the foreground. An item that failed in the background (see the
-  /// status observer) or a player that failed outright is rebuilt instead of staying broken.
+  /// Called when the app returns to the foreground. An item that failed in the background (see
+  /// `itemFailed`) or a player that failed outright is rebuilt instead of staying broken.
   func reloadIfFailed(wasPlayingPlayer: AVPlayer?) {
     guard let player = self.player else {
       return
@@ -443,15 +602,20 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   }
 
   /// Replaces the player and its item, e.g. after the system reset its media services, which
-  /// invalidates every existing player.
+  /// invalidates every existing player. Inactive views just drop theirs.
   func reload(resume: Bool? = nil) {
     guard let player = self.player, !self.isFullscreen else {
       return
     }
+    if !self.isViewActive {
+      self.releasePlayer(failed: true)
+      return
+    }
+
     let resume = resume ?? self.isPlaying
     let wasMuted = player.isMuted
 
-    self.destroy()
+    self.releasePlayer(failed: true)
     // The next player starts muted, so keep JS in sync until it's unmuted again
     if !wasMuted {
       self.onMutedChange([
@@ -460,7 +624,8 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     }
 
     self.ignoreAutoplay = resume
-    self.setup()
+    self.isLoading = true
+    self.coldStart()
   }
 
   // MARK: - AVPlayerViewControllerDelegate
@@ -476,6 +641,8 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
       }
 
       self.isFullscreen = false
+      // Back inline, the player layer takes over again
+      self.removeFullscreenController()
       if self.enteredFullScreenMuted {
         self.mute()
       }
@@ -483,35 +650,162 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
       if !self.enteredFullScreenWithIdleTimerDisabled {
         UIApplication.shared.isIdleTimerDisabled = false
       }
+
+      // Unmounted while fullscreen, see `didMoveToWindow`
+      if self.window == nil {
+        self.didLeaveWindow()
+      } else {
+        ViewManager.shared.updateActiveView()
+      }
     }
   }
 
   // MARK: - visibility
 
+  /// Called by ViewManager. Returns false if the change was refused (fullscreen).
   func setIsCurrentlyActive(active: Bool) -> Bool {
     if self.isFullscreen {
       return false
     }
+    if active == self.isViewActive {
+      return true
+    }
 
     self.isViewActive = active
     if active {
-      if self.autoplay || self.forceTakeover {
-        self.setup()
+      if let url = self.url {
+        ScopeRegistry.shared.setLastActiveURL(url, scope: self.scope)
       }
+      self.takeCachedPlayer(fromInactiveView: true)
+      let wasPrepared =
+        self.player != nil && self.playerWasPrepared
+        && self.player?.currentItem?.status == .readyToPlay
+      if self.url != nil && (self.autoplay || self.forceTakeover || self.ignoreAutoplay) {
+        PlayerCache.shared.recordActivation(wasPrepared: wasPrepared)
+      }
+      self.onActiveChange([
+        "isActive": true,
+        "wasPrepared": wasPrepared,
+      ])
+      self.applyPlaybackSettings()
+      self.startActivePlayback(immediate: self.ignoreAutoplay || self.forceTakeover)
     } else {
-      self.destroy()
+      self.onActiveChange([
+        "isActive": false
+      ])
+      self.deactivate()
     }
     return true
+  }
+
+  /// Plays straight away with a prepared player. Otherwise builds one, which is deferred while
+  /// scrolling unless the user asked for this video (`immediate`).
+  private func startActivePlayback(immediate: Bool) {
+    guard self.isViewActive, self.autoplay || self.forceTakeover || self.ignoreAutoplay else {
+      return
+    }
+
+    if self.player != nil {
+      if self.player?.currentItem?.status == .readyToPlay {
+        self.playIfReady()
+      } else {
+        // The item status observer starts playback once it's ready
+        self.isLoading = true
+      }
+      return
+    }
+
+    guard self.url != nil else {
+      return
+    }
+    self.isLoading = true
+    if immediate {
+      self.isColdStartPending = false
+      self.coldStart()
+    } else {
+      self.scheduleColdStart()
+    }
+  }
+
+  private func playIfReady() {
+    guard self.isViewActive, let player = self.player,
+      player.currentItem?.status == .readyToPlay
+    else {
+      return
+    }
+    self.isLoading = false
+    guard self.autoplay || self.ignoreAutoplay else {
+      return
+    }
+    if !self.isPlaying {
+      self.play()
+    }
+    if !self.beginMuted && player.isMuted {
+      self.unmute()
+    }
+  }
+
+  /// Pauses, and keeps the player only if it's still within the preload budget. JS keeps the
+  /// mute state globally, so the player is muted silently: reporting it would mute the next video
+  /// too. Its `beginMuted` decides when it activates again.
+  private func deactivate() {
+    self.isColdStartPending = false
+    self.ignoreAutoplay = false
+
+    guard let player = self.player else {
+      self.isLoading = false
+      return
+    }
+
+    self.pause()
+    self.isLoading = false
+    self.isBuffering = false
+    if !player.isMuted {
+      player.isMuted = true
+      AudioManagement.shared.setPlayingVideo(false)
+    }
+
+    if let url = self.playerURL, PlayerCache.shared.shouldKeep(player, url: url) {
+      self.applyPlaybackSettings()
+    } else {
+      self.releasePlayer(failed: false)
+    }
+  }
+
+  /// The active player buffers like it always has, at any resolution. Inactive ones follow the
+  /// preload budget.
+  private func applyPlaybackSettings() {
+    guard let item = self.player?.currentItem else {
+      return
+    }
+    if self.isViewActive || self.isFullscreen {
+      item.preferredForwardBufferDuration = PlayerCache.activeForwardBufferSeconds
+      item.preferredMaximumResolution = .zero
+    } else {
+      item.preferredForwardBufferDuration = BudgetMonitor.shared.budget.forwardBufferSeconds
+    }
+  }
+
+  func applyInactiveForwardBuffer(_ seconds: Double) {
+    if self.holdsInactivePlayer {
+      self.player?.currentItem?.preferredForwardBufferDuration = seconds
+    }
   }
 
   // MARK: - controls
 
   private func play() {
-    if self.player?.isMuted == true {
+    guard let player = self.player else {
+      return
+    }
+    if player.isMuted {
       AudioManagement.shared.ensureMixing()
     }
-    self.player?.play()
+    player.play()
     self.isPlaying = true
+    if let url = self.playerURL {
+      PlayerCache.shared.markPlayed(player, url: url)
+    }
   }
 
   private func pause() {
@@ -523,14 +817,23 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   func togglePlayback() {
     if self.isPlaying {
       self.pause()
+      return
+    }
+
+    self.ignoreAutoplay = true
+    if !self.isViewActive {
+      // Tap override: this view takes over until it scrolls out of view
+      ViewManager.shared.setActiveView(self)
+      return
+    }
+
+    self.isActivationSticky = true
+    if self.player == nil {
+      self.isLoading = true
+      self.isColdStartPending = false
+      self.coldStart()
     } else {
-      if self.player == nil {
-        ViewManager.shared.setActiveView(self)
-        self.ignoreAutoplay = true
-        self.setup()
-      } else {
-        self.play()
-      }
+      self.play()
     }
   }
 
@@ -559,10 +862,35 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   }
 
   func enterFullscreen(keepDisplayOn: Bool) {
-    guard let pViewController = self.pViewController,
-      !isFullscreen
-    else {
+    guard let player = self.player, !isFullscreen else {
       return
+    }
+    // An inactive view can hold a preloaded player, which mustn't play alongside the active one
+    if !self.isViewActive {
+      ViewManager.shared.setActiveView(self)
+      guard self.isViewActive, self.player === player else {
+        return
+      }
+    }
+
+    // Inline playback renders through `playerLayerView`. The system fullscreen presentation needs
+    // an AVPlayerViewController, so it's created over the inline view only now, and removed again
+    // when fullscreen ends or the player goes away.
+    let pViewController = self.pViewController ?? AVPlayerViewController()
+    if self.pViewController == nil {
+      pViewController.view.frame = self.bounds
+      pViewController.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+      pViewController.view.backgroundColor = .clear
+      pViewController.showsPlaybackControls = false
+      pViewController.delegate = self
+      pViewController.videoGravity = .resizeAspectFill
+      if #available(iOS 16.0, *) {
+        pViewController.allowsVideoFrameAnalysis = false
+      }
+      pViewController.player = player
+      self.addSubview(pViewController.view)
+      pViewController.view.layoutIfNeeded()
+      self.pViewController = pViewController
     }
 
     let selectorName = "enterFullScreenAnimated:completionHandler:"
@@ -570,48 +898,15 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
 
     if pViewController.responds(to: selectorToForceFullScreenMode) {
       pViewController.perform(selectorToForceFullScreenMode, with: true, with: nil)
-      self.enteredFullScreenMuted = self.player?.isMuted ?? true
+      self.enteredFullScreenMuted = player.isMuted
       self.unmute()
       self.isFullscreen = true
       self.enteredFullScreenWithIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
       if keepDisplayOn {
         UIApplication.shared.isIdleTimerDisabled = true
       }
+    } else {
+      self.removeFullscreenController()
     }
-  }
-}
-
-// 🚨 DANGER 🚨
-// These functions need to be called from the main thread. Xcode will warn you if you call one of them
-// off the main thread, so pay attention!
-extension UIView {
-  func getPositionOnScreen() -> CGRect? {
-    if let window = self.window {
-      return self.convert(self.bounds, to: window)
-    }
-    return nil
-  }
-
-  func isViewableEnough() -> Bool {
-    return calculateVisibilityPercentage() >= 0.5
-  }
-
-  func calculateVisibilityPercentage() -> CGFloat {
-    guard let window = self.window else {
-      return 0
-    }
-
-    let position = self.convert(self.bounds, to: window)
-
-    // Create screen bounds with 100px top margin to account for fixed header
-    var screenBounds = window.bounds
-    screenBounds.origin.y += 100
-    screenBounds.size.height -= 100
-
-    let intersection = position.intersection(screenBounds)
-    let viewArea = position.width * position.height
-    let visibleArea = intersection.width * intersection.height
-
-    return viewArea > 0 ? visibleArea / viewArea : 0
   }
 }
