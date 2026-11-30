@@ -39,6 +39,11 @@ Rules:
   becomes active. A `prefetched` entry should be used to speed that up (iOS:
   build the item from the already-loaded asset; Android: take the media source
   from the preload manager).
+- A view that becomes active also takes the cached player from an inactive view
+  holding it (a handover), e.g. a thread opened over the feed showing the same
+  video. Fullscreen and active views never hand theirs over.
+- A taken prepared, parked or handed-over player keeps its position (no seek to
+  0): it's the same video, so it continues where it was.
 - When a view detaches: if its URL is still in any queue and the budget allows,
   the player becomes `parked` (paused, detached from the layer/surface);
   otherwise it's released.
@@ -61,6 +66,9 @@ keep their best rank.
 Applying the merged queue against the budget:
 
 ```ts
+// inUse: URLs whose cached player an active or fullscreen view holds (or will
+// build). A view playing a private second player for a URL doesn't count, so
+// the cached one stays prepared or parked for the views that share it.
 const queue = mergedQueue.filter(url => !inUse.has(url))
 ensurePrepared(queue.slice(0, budget.prepared))
 ensurePrefetched(queue.slice(budget.prepared, budget.prepared + budget.prefetched))

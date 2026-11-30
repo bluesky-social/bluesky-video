@@ -212,7 +212,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     }
 
     if self.isViewActive {
-      self.takeCachedPlayer()
+      self.takeCachedPlayer(fromInactiveView: true)
       self.startActivePlayback(immediate: false)
     } else {
       self.takeCachedPlayer()
@@ -224,12 +224,15 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     }
   }
 
-  /// Takes the cache's prepared or parked player for our URL, if nobody else is using it.
-  private func takeCachedPlayer() {
+  /// Takes the cache's prepared or parked player for our URL, if nobody else is using it. An active
+  /// view also takes it from an inactive view holding it.
+  private func takeCachedPlayer(fromInactiveView: Bool = false) {
     guard let url = self.url, self.player == nil, self.window != nil else {
       return
     }
-    if let player = PlayerCache.shared.checkout(url: url, for: self) {
+    if let player = PlayerCache.shared.checkout(
+      url: url, for: self, takeFromInactiveView: fromInactiveView)
+    {
       self.attach(player: player, url: url, wasPrepared: true)
     }
   }
@@ -241,7 +244,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     }
 
     // Something may have been prepared since we asked
-    self.takeCachedPlayer()
+    self.takeCachedPlayer(fromInactiveView: true)
     if self.player != nil {
       self.playIfReady()
       return
@@ -309,8 +312,26 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
 
   /// Lets go of the player: the cache parks it if it's still queued, otherwise it's released.
   func releasePlayer(failed: Bool) {
-    guard let player = self.player else {
+    guard let detached = self.detachPlayer() else {
       return
+    }
+    if let url = detached.url {
+      PlayerCache.shared.checkin(player: detached.player, url: url, failed: failed)
+    } else {
+      detached.player.replaceCurrentItem(with: nil)
+    }
+  }
+
+  /// Another view showing our URL became active and takes the player, see `PlayerCache.checkout`.
+  func handOverPlayer() {
+    self.detachPlayer()?.player.isMuted = true
+  }
+
+  /// Stops showing and following the player without giving it back to anyone.
+  @discardableResult
+  private func detachPlayer() -> (player: AVPlayer, url: URL?)? {
+    guard let player = self.player else {
+      return nil
     }
     let url = self.playerURL
 
@@ -345,12 +366,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     if heldAudioFocus {
       AudioManagement.shared.setPlayingVideo(false)
     }
-
-    if let url = url {
-      PlayerCache.shared.checkin(player: player, url: url, failed: failed)
-    } else {
-      player.replaceCurrentItem(with: nil)
-    }
+    return (player, url)
   }
 
   /// Tears down the controller created for fullscreen, if any.
@@ -657,7 +673,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
 
     self.isViewActive = active
     if active {
-      self.takeCachedPlayer()
+      self.takeCachedPlayer(fromInactiveView: true)
       let wasPrepared =
         self.player != nil && self.playerWasPrepared
         && self.player?.currentItem?.status == .readyToPlay
@@ -746,7 +762,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
       AudioManagement.shared.setPlayingVideo(false)
     }
 
-    if let url = self.playerURL, PlayerCache.shared.isPreparedTarget(url) {
+    if let url = self.playerURL, PlayerCache.shared.shouldKeep(player, url: url) {
       self.applyPlaybackSettings()
     } else {
       self.releasePlayer(failed: false)

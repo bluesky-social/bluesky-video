@@ -89,10 +89,11 @@ final class PlayerCache {
 
     var heldURLs = Set<URL>()
     for view in views where view.holdsInactivePlayer {
-      guard let url = view.playerURL else {
+      guard let url = view.playerURL, let player = view.player else {
         continue
       }
-      if preparedSet.contains(url) && heldURLs.insert(url).inserted {
+      if preparedSet.contains(url) && self.entries[url]?.player === player {
+        heldURLs.insert(url)
         view.applyInactiveForwardBuffer(budget.forwardBufferSeconds)
       } else {
         self.evictions += 1
@@ -150,8 +151,8 @@ final class PlayerCache {
     }
   }
 
-  /// The active and fullscreen views' URLs don't take a slot; the rest of the merged queue fills
-  /// the prepared budget, then the prefetched budget.
+  /// URLs whose cached player the active or fullscreen view holds (or will build) don't take a
+  /// slot; the rest of the merged queue fills the prepared budget, then the prefetched budget.
   private func computeTargets(views: [VideoView]) -> (prepared: [URL], prefetch: [URL]) {
     if self.isBackgrounded {
       return ([], [])
@@ -160,7 +161,13 @@ final class PlayerCache {
     let budget = BudgetMonitor.shared.budget
     var exempt = Set<URL>()
     for view in views where view.isViewActive || view.isFullscreenPresented {
-      if let url = view.playerURL ?? view.url {
+      guard let url = view.playerURL ?? view.url else {
+        continue
+      }
+      // A view playing a second player for this URL leaves the cached one to other views, e.g.
+      // the feed's player while a thread shows the same video.
+      let cachedPlayer = self.entries[url]?.player
+      if cachedPlayer == nil || cachedPlayer === view.player {
         exempt.insert(url)
       }
     }
@@ -179,10 +186,12 @@ final class PlayerCache {
     return (prepared, prefetch)
   }
 
-  /// Whether a player for this URL may stay alive without being active, judged against the
-  /// current state rather than the last reconcile, since the caller is usually changing it.
-  func isPreparedTarget(_ url: URL) -> Bool {
-    return self.computeTargets(views: ViewManager.shared.allViews()).prepared.contains(url)
+  /// Whether a player may stay alive without being active: it's the cache's player for its URL
+  /// and the URL is a prepared target. Judged against the current state rather than the last
+  /// reconcile, since the caller is usually changing it.
+  func shouldKeep(_ player: AVPlayer, url: URL) -> Bool {
+    return self.entries[url]?.player === player
+      && self.computeTargets(views: ViewManager.shared.allViews()).prepared.contains(url)
   }
 
   // MARK: - prefetching
@@ -346,13 +355,26 @@ final class PlayerCache {
   // MARK: - views
 
   /// Hands a prepared or parked player to a view, if there's one for the URL that nobody's using.
-  func checkout(url: URL, for view: VideoView) -> AVPlayer? {
-    guard let entry = self.entries[url], let player = entry.player, entry.owner == nil else {
+  /// With `takeFromInactiveView` (for a view becoming active), an inactive view holding it hands
+  /// it over, keeping its position.
+  func checkout(url: URL, for view: VideoView, takeFromInactiveView: Bool = false) -> AVPlayer? {
+    guard let entry = self.entries[url], let player = entry.player else {
+      return nil
+    }
+    let owner = entry.owner
+    if let owner = owner, !(takeFromInactiveView && owner.holdsInactivePlayer) {
       return nil
     }
     if player.status == .failed || player.currentItem == nil || player.currentItem?.status == .failed {
-      self.releasePlayer(of: entry, countWasted: false)
+      // A holder finds out from its own item observer
+      if owner == nil {
+        self.releasePlayer(of: entry, countWasted: false)
+      }
       return nil
+    }
+    if let owner = owner {
+      owner.handOverPlayer()
+      Log.info("hand over \(Log.short(url))")
     }
 
     entry.statusObservation?.invalidate()
@@ -396,7 +418,7 @@ final class PlayerCache {
     let isHealthy =
       !failed && player.status != .failed && player.currentItem != nil
       && player.currentItem?.status != .failed
-    if isHealthy && !self.isBackgrounded && self.isPreparedTarget(url) {
+    if isHealthy && !self.isBackgrounded && self.shouldKeep(player, url: url) {
       entry.wasInUse = true
       player.currentItem?.preferredForwardBufferDuration =
         BudgetMonitor.shared.budget.forwardBufferSeconds
