@@ -98,7 +98,6 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   private var isDestroyed = true
 
   required init(appContext: AppContext? = nil) {
-    self.pViewController = AVPlayerViewController()
     super.init(appContext: appContext)
     self.clipsToBounds = true
   }
@@ -141,6 +140,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
 
     self.pViewController = pViewController
     self.player = player
+    self.attachPlayerViewController()
 
     // Get the player item and add it to the player
     DispatchQueue.global(qos: .background).async { [weak self] in
@@ -194,13 +194,74 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
     self.pViewController?.player = nil
 
     // Remove the view controller
-    self.pViewController?.view.removeFromSuperview()
-    self.pViewController?.removeFromParent()
+    self.detachPlayerViewController()
     self.pViewController = nil
   }
 
   override func didMoveToWindow() {
+    super.didMoveToWindow()
     ViewManager.shared.add(self)
+    if self.window != nil {
+      self.attachPlayerViewController()
+    }
+  }
+
+  // MARK: - view controller containment
+
+  /**
+   AVKit expects an embedded AVPlayerViewController to be a child of the view controller that owns
+   its view, and relies on that hierarchy to present and dismiss fullscreen. Adding only the view
+   leaves AVKit to work out the presentation context itself.
+
+   The guards follow ExpoModulesCore's SwiftUIHostingView, which does the same thing for its
+   hosting controller.
+   */
+  private func attachPlayerViewController() {
+    guard let pViewController = self.pViewController,
+      self.window != nil,
+      let parent = self.reactViewController(),
+      pViewController.parent !== parent
+    else {
+      return
+    }
+
+    // `reactViewController()` walks the responder chain, which can lead outside the view hierarchy
+    // (e.g. from an input accessory view). UIKit throws if a child's view isn't inside its parent's.
+    guard parent.viewIfLoaded.map({ self.isDescendant(of: $0) }) ?? false else {
+      return
+    }
+
+    // These only expect screens or tabs as children
+    if parent is UINavigationController || parent is UITabBarController {
+      return
+    }
+
+    // Leave containment alone while AVKit has the controller fullscreen. The exit handler calls this
+    // again once it's over.
+    if self.isFullscreen {
+      return
+    }
+
+    // The view was moved under a different view controller
+    if pViewController.parent != nil {
+      pViewController.willMove(toParent: nil)
+      pViewController.removeFromParent()
+    }
+
+    parent.addChild(pViewController)
+    pViewController.didMove(toParent: parent)
+  }
+
+  private func detachPlayerViewController() {
+    guard let pViewController = self.pViewController else {
+      return
+    }
+
+    if pViewController.parent != nil {
+      pViewController.willMove(toParent: nil)
+    }
+    pViewController.view.removeFromSuperview()
+    pViewController.removeFromParent()
   }
 
   override func willMove(toWindow newWindow: UIWindow?) {
@@ -324,13 +385,35 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
       }
 
       self.isFullscreen = false
+      if !self.enteredFullScreenWithIdleTimerDisabled {
+        UIApplication.shared.isIdleTimerDisabled = false
+      }
+
+      // willMove(toWindow:) ignores the inline view leaving the window while fullscreen is up (e.g.
+      // the screen was popped underneath it), so nothing tore it down. Do that now rather than
+      // resuming playback offscreen. Wait for the next run loop turn so AVKit has finished with
+      // the transition before the player view controller is released.
+      if self.window == nil {
+        DispatchQueue.main.async { [weak self] in
+          guard let self = self, self.window == nil, !self.isFullscreen else {
+            return
+          }
+          ViewManager.shared.remove(self)
+          self.destroy()
+        }
+        return
+      }
+
+      // In case the view moved under a different view controller while fullscreen was up. Also
+      // after AVKit is done with the transition.
+      DispatchQueue.main.async { [weak self] in
+        self?.attachPlayerViewController()
+      }
+
       if self.enteredFullScreenMuted {
         self.mute()
       }
       self.play()
-      if !self.enteredFullScreenWithIdleTimerDisabled {
-        UIApplication.shared.isIdleTimerDisabled = false
-      }
     }
   }
 
