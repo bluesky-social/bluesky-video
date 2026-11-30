@@ -138,6 +138,19 @@ internal object PlayerCache {
         var enabled = true
         var insetTopDp = 0.0
         var insetBottomDp = 0.0
+        var lastActiveUrl: String? = null
+
+        /**
+         * The video someone just watched is the likeliest to come back (back navigation, a
+         * lightbox), so it goes first while JS still queues it.
+         */
+        fun rankedQueue(): List<String> {
+            val url = lastActiveUrl
+            if (url == null || queue.firstOrNull() == url || url !in queue) {
+                return queue
+            }
+            return listOf(url) + (queue - url)
+        }
     }
 
     private val scopes = LinkedHashMap<String, Scope>()
@@ -232,6 +245,16 @@ internal object PlayerCache {
 
     fun isScopeEnabled(scope: String): Boolean = scopes[scope]?.enabled ?: true
 
+    /** Set on activation, cleared (null) when the view is scrolled away. See [Scope.rankedQueue]. */
+    fun setLastActiveUrl(
+        scope: String,
+        url: String?,
+    ) {
+        if (url != null || scopes.containsKey(scope)) {
+            scopeFor(scope).lastActiveUrl = url
+        }
+    }
+
     /** Top and bottom activation insets in dp. */
     fun activationInsets(scope: String): Pair<Double, Double> {
         val state = scopes[scope] ?: return 0.0 to 0.0
@@ -247,7 +270,7 @@ internal object PlayerCache {
     private fun mergedQueue(): List<String> {
         val merged = LinkedHashSet<String>()
         for (enabled in listOf(true, false)) {
-            val queues = scopes.values.filter { it.enabled == enabled }.map { it.queue }
+            val queues = scopes.values.filter { it.enabled == enabled }.map { it.rankedQueue() }
             val longest = queues.maxOfOrNull { it.size } ?: 0
             for (rank in 0 until longest) {
                 for (queue in queues) {
@@ -529,10 +552,17 @@ internal object PlayerCache {
         entry: CachedPlayer,
         leavingOwner: BlueskyVideoView,
     ): Boolean {
-        if (!entry.isShared || entry.isReleased || entry.url in failedUrls || isHidden) {
+        if (!entry.isShared || entry.isReleased || entry.url in failedUrls) {
             return false
         }
-        return entry.url in computeTiers(leavingOwner).prepared
+        if (!isHidden && entry.url in computeTiers(leavingOwner).prepared) {
+            return true
+        }
+        // Callers release the player when it isn't kept.
+        if (entry.hasPlayed) {
+            Log.d(LOG_TAG, "release ${describe(entry.url)} (not kept)")
+        }
+        return false
     }
 
     /** Called by the owner after detaching the player from its surface. */

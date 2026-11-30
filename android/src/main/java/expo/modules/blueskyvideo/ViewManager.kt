@@ -182,6 +182,7 @@ class ViewManager {
             }
             // Set first, so the view counts as active (pinned) while it sets up its player.
             currentlyActiveView = view
+            PlayerCache.setLastActiveUrl(view.scope, view.urlString)
             view.isStickyActive = sticky
             view.setIsCurrentlyActive(true)
             PlayerCache.scheduleApply()
@@ -252,6 +253,10 @@ class ViewManager {
                         current.visibleFraction < DEACTIVATE_FRACTION
                 )
             ) {
+                // Scrolled away rather than covered or unmounted: rank what's ahead normally.
+                if (current in views && current.isShown && PlayerCache.isScopeEnabled(current.scope)) {
+                    PlayerCache.setLastActiveUrl(current.scope, null)
+                }
                 deactivate(current)
                 current = null
             }
