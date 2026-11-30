@@ -13,6 +13,7 @@ final class ScopeRegistry {
   private var queueOrder: [String] = []
   private var disabledScopes: Set<String> = []
   private var activationInsets: [String: UIEdgeInsets] = [:]
+  private var lastActiveURLs: [String: URL] = [:]
 
   func setQueue(scope: String, urls: [String]) {
     var seen = Set<URL>()
@@ -41,6 +42,26 @@ final class ScopeRegistry {
     self.queueOrder.removeAll { $0 == scope }
     self.disabledScopes.remove(scope)
     self.activationInsets.removeValue(forKey: scope)
+    self.lastActiveURLs.removeValue(forKey: scope)
+  }
+
+  /// Set on activation, cleared (nil) when the view is scrolled away. See `rankedQueue`.
+  func setLastActiveURL(_ url: URL?, scope: String) {
+    self.lastActiveURLs[scope] = url
+  }
+
+  /// The video someone just watched is the likeliest to come back (back navigation, a lightbox),
+  /// so it goes first while JS still queues it.
+  private func rankedQueue(_ scope: String) -> [URL]? {
+    guard let queue = self.queues[scope], let url = self.lastActiveURLs[scope],
+      queue.first != url, let index = queue.firstIndex(of: url)
+    else {
+      return self.queues[scope]
+    }
+    var ranked = queue
+    ranked.remove(at: index)
+    ranked.insert(url, at: 0)
+    return ranked
   }
 
   func isEnabled(_ scope: String) -> Bool {
@@ -60,7 +81,7 @@ final class ScopeRegistry {
     var seen = Set<URL>()
     var result: [URL] = []
     for group in [enabled, disabled] {
-      let lists = group.compactMap { self.queues[$0] }
+      let lists = group.compactMap { self.rankedQueue($0) }
       let longest = lists.map { $0.count }.max() ?? 0
       for rank in 0..<longest {
         for list in lists where rank < list.count {

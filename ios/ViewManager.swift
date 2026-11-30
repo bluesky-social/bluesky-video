@@ -214,6 +214,9 @@ class ViewManager: Manager<VideoView> {
         else {
           return
         }
+      } else if current.isActivationCandidate {
+        // Scrolled away rather than covered or unmounted: rank what's ahead normally
+        ScopeRegistry.shared.setLastActiveURL(nil, scope: current.scope)
       }
     }
 

@@ -425,6 +425,9 @@ final class PlayerCache {
       self.observeWhileIdle(entry)
       Log.info("park \(Log.short(url))")
     } else {
+      if isHealthy && entry.hasPlayed {
+        Log.info("release \(Log.short(url)) (not kept)")
+      }
       self.releasePlayer(of: entry, countWasted: !failed)
     }
     // Something else may fit in the budget now

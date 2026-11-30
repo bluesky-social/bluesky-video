@@ -673,6 +673,9 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
 
     self.isViewActive = active
     if active {
+      if let url = self.url {
+        ScopeRegistry.shared.setLastActiveURL(url, scope: self.scope)
+      }
       self.takeCachedPlayer(fromInactiveView: true)
       let wasPrepared =
         self.player != nil && self.playerWasPrepared

@@ -63,6 +63,13 @@ one behind. Queues from all scopes are merged: enabled scopes first
 (interleaved by rank), then disabled scopes' queues after them. Duplicate URLs
 keep their best rank.
 
+Native also moves each scope's last active URL to the front of that scope's
+queue, if the queue still contains it: the video someone just watched is the
+likeliest to come back (back navigation, a lightbox). It's forgotten once its
+view is scrolled away, so it doesn't hold a slot that the next video ahead
+needs. Being covered, unmounted or having its scope disabled doesn't count as
+scrolled away.
+
 Applying the merged queue against the budget:
 
 ```ts
