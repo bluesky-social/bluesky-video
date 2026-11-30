@@ -276,24 +276,8 @@ class BlueskyVideoView(
         surfaceIsGoingAway: Boolean = false,
         allowPark: Boolean = true,
     ) {
-        val cached = this.cachedPlayer ?: return
+        val cached = this.stopUsingPlayer() ?: return
         val player = cached.player
-
-        this.isLoading = false
-        this.isBuffering = false
-        this.ignoreAutoplay = false
-
-        // Inactive views give back players they never played, which isn't worth an event.
-        if (this.isPlaying) {
-            this.pause()
-        } else {
-            player.pause()
-        }
-        this.silence(player)
-        this.removeProgressTracker()
-        this.playerListener?.let { player.removeListener(it) }
-        this.playerListener = null
-        this.cachedPlayer = null
 
         if (allowPark && PlayerCache.shouldKeep(cached, this)) {
             this.playerView.player = null
@@ -314,6 +298,35 @@ class BlueskyVideoView(
             // now that there is no player.
             this.playerView.videoSurfaceView?.visibility = View.GONE
         }
+    }
+
+    /** Another view showing this URL became active and takes the player, see [PlayerCache.claim]. */
+    internal fun handOverPlayer() {
+        this.stopUsingPlayer() ?: return
+        this.playerView.player = null
+        this.playerView.videoSurfaceView?.visibility = View.GONE
+    }
+
+    private fun stopUsingPlayer(): CachedPlayer? {
+        val cached = this.cachedPlayer ?: return null
+        val player = cached.player
+
+        this.isLoading = false
+        this.isBuffering = false
+        this.ignoreAutoplay = false
+
+        // Inactive views give back players they never played, which isn't worth an event.
+        if (this.isPlaying) {
+            this.pause()
+        } else {
+            player.pause()
+        }
+        this.silence(player)
+        this.removeProgressTracker()
+        this.playerListener?.let { player.removeListener(it) }
+        this.playerListener = null
+        this.cachedPlayer = null
+        return cached
     }
 
     /** The cache evicted this view's player, or it failed while nobody was watching. */
@@ -342,7 +355,7 @@ class BlueskyVideoView(
             return
         }
         // A prepared player may have turned up while we waited for scrolling to settle.
-        val cached = PlayerCache.claim(this) ?: PlayerCache.createForView(this) ?: return
+        val cached = PlayerCache.claim(this, takeFromInactive = true) ?: PlayerCache.createForView(this) ?: return
         this.attachPlayer(cached)
         this.isLoading = true
         this.startPlaybackIfNeeded()
@@ -610,7 +623,7 @@ class BlueskyVideoView(
                 this.detachPlayer(allowPark = false)
             }
             if (this.cachedPlayer == null) {
-                PlayerCache.claim(this)?.let { this.attachPlayer(it) }
+                PlayerCache.claim(this, takeFromInactive = true)?.let { this.attachPlayer(it) }
             }
             val wasPrepared = this.cachedPlayer != null
             PlayerCache.recordActivation(wasPrepared)

@@ -265,8 +265,8 @@ internal object PlayerCache {
 
     /**
      * Splits the merged queue into what should have a prepared player and what should only be
-     * prefetched. URLs that active or fullscreen views are showing don't count, except for
-     * [leavingOwner]'s, which is about to give its player back.
+     * prefetched. URLs whose shared player an active or fullscreen view holds (or will build) don't
+     * count, except for [leavingOwner]'s, which is about to give its player back.
      */
     private fun computeTiers(leavingOwner: BlueskyVideoView? = null): Tiers {
         if (isHidden) {
@@ -275,8 +275,15 @@ internal object PlayerCache {
         val budget = BudgetController.budget
         val excluded = HashSet<String>()
         for (view in ViewManager.pinnedViews()) {
-            if (view !== leavingOwner) {
-                view.urlString?.let { excluded.add(it) }
+            val url = view.urlString ?: continue
+            if (view === leavingOwner) {
+                continue
+            }
+            // A pinned view playing a private player for this URL leaves the shared one to other
+            // views, e.g. the feed's player while a thread shows the same video.
+            val shared = entries[url]
+            if (shared == null || shared.owner === view) {
+                excluded.add(url)
             }
         }
         val prepared = ArrayList<String>(budget.prepared)
@@ -465,12 +472,27 @@ internal object PlayerCache {
 
     // Views
 
-    /** Hands [view] the cache's player for its URL, if there is one and nobody else uses it. */
-    fun claim(view: BlueskyVideoView): CachedPlayer? {
+    /**
+     * Hands [view] the cache's player for its URL, if there is one and nobody else uses it. With
+     * [takeFromInactive] (for a view becoming active), a view that holds it without being pinned
+     * hands it over, keeping its position.
+     */
+    fun claim(
+        view: BlueskyVideoView,
+        takeFromInactive: Boolean = false,
+    ): CachedPlayer? {
         val url = view.urlString ?: return null
         val entry = entries[url] ?: return null
-        if (entry.owner != null || entry.isReleased || entry.player.playerError != null) {
+        if (entry.isReleased || entry.player.playerError != null) {
             return null
+        }
+        val owner = entry.owner
+        if (owner != null) {
+            if (!takeFromInactive || ViewManager.isPinned(owner)) {
+                return null
+            }
+            owner.handOverPlayer()
+            Log.d(LOG_TAG, "hand over ${describe(url)}")
         }
         entry.owner = view
         entry.wasAttached = true
