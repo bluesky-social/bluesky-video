@@ -25,6 +25,11 @@ class ViewManager: Manager<VideoView> {
 
   override func remove(_ object: VideoView) {
     super.remove(object)
+    // Otherwise the stale reference makes updateActiveView skip this view if it comes back, and
+    // keeps it alive in the meantime
+    if self.currentlyActiveView === object {
+      self.clearActiveView()
+    }
     self.prevCount = self.count()
   }
 
