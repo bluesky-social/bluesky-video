@@ -6,6 +6,7 @@
 //
 
 import Foundation
+import UIKit
 
 class ViewManager: Manager<VideoView> {
   static let shared = ViewManager()
