@@ -53,6 +53,10 @@ public class BlueskyVideoModule: Module {
         view.beginMuted = prop
       }
 
+      Prop("loop") { (view: VideoView, prop: Bool) in
+        view.loop = prop
+      }
+
       Prop("forceTakeover") { (view: VideoView, prop: Bool) in
         view.forceTakeover = prop
       }

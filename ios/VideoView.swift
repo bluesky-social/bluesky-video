@@ -9,6 +9,7 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   // props
   var autoplay: Bool = true
   var beginMuted = true
+  var loop = true
   var url: URL? {
     didSet {
       if url == nil || url == oldValue {
@@ -279,8 +280,12 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   // MARK: - observers
 
   @objc func playerDidFinishPlaying(notification: NSNotification) {
-    self.player?.seek(to: CMTime.zero)
-    self.play()
+    if self.loop {
+      self.player?.seek(to: CMTime.zero)
+      self.play()
+    } else {
+      self.isPlaying = false
+    }
   }
 
   override func observeValue(
@@ -438,6 +443,12 @@ class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   // MARK: - controls
 
   private func play() {
+    // With loop off the player stays parked on the last frame, where play() does nothing.
+    if let item = self.player?.currentItem, item.duration.isNumeric,
+      item.duration.seconds - item.currentTime().seconds < 0.1
+    {
+      self.player?.seek(to: CMTime.zero)
+    }
     if self.player?.isMuted == true {
       AudioManagement.shared.ensureMixing()
     }
