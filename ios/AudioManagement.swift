@@ -10,7 +10,9 @@ import AVFAudio
 class AudioManagement {
   static let shared = AudioManagement()
 
-  let audioSession = AVAudioSession.sharedInstance()
+  // The first sharedInstance() call blocks on the audio server (~5 ms on an iPhone 14), and OnCreate
+  // runs on the JS thread before the bundle starts, so only touch the session inside `queue`.
+  private var audioSession: AVAudioSession { AVAudioSession.sharedInstance() }
   var prevAudioCategory: AVAudioSession.Category?
   var prevAudioActive: Bool = false
 
