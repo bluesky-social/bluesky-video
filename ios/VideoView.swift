@@ -1,5 +1,6 @@
 import AVFoundation
 import ExpoModulesCore
+import React
 
 class VideoView: ExpoView, AVPlayerViewControllerDelegate {
   private var pViewController: AVPlayerViewController?
