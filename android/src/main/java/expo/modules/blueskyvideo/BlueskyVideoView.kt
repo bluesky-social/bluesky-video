@@ -53,6 +53,11 @@ class BlueskyVideoView(
     var autoplay = false
     var beginMuted = true
     var ignoreAutoplay = false
+    var loop = true
+        set(value) {
+            field = value
+            this.player?.repeatMode = if (value) ExoPlayer.REPEAT_MODE_ALL else ExoPlayer.REPEAT_MODE_OFF
+        }
 
     var isFullscreen: Boolean = false
         private set(value) {
@@ -315,6 +320,10 @@ class BlueskyVideoView(
     // Controls
 
     private fun play() {
+        // With loop off the player sits in STATE_ENDED, where play() does nothing.
+        if (this.player?.playbackState == ExoPlayer.STATE_ENDED) {
+            this.player?.seekTo(0)
+        }
         this.isPlaying = true
         this.player?.play()
     }
@@ -529,7 +538,7 @@ class BlueskyVideoView(
                 setSeekBackIncrementMs(5000)
             }.build()
             .apply {
-                repeatMode = ExoPlayer.REPEAT_MODE_ALL
+                repeatMode = if (this@BlueskyVideoView.loop) ExoPlayer.REPEAT_MODE_ALL else ExoPlayer.REPEAT_MODE_OFF
                 playWhenReady = false
                 volume = 0f
                 addListener(playerListener)

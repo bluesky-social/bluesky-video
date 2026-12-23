@@ -21,6 +21,11 @@ export type BlueskyVideoViewProps = {
   url: string
   autoplay: boolean
   beginMuted?: boolean
+  /**
+   * Defaults to true. When false, playback stops at the end, and the next
+   * play starts again from the beginning.
+   */
+  loop?: boolean
   forceTakeover?: boolean
   accessibilityHint?: string
   accessibilityLabel?: string
