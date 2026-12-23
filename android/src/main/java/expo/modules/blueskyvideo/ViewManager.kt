@@ -39,6 +39,11 @@ class ViewManager {
             if (pendingView == view) {
                 this.cancelPendingView()
             }
+            // Otherwise the stale reference makes updateActiveView skip this view if it comes back,
+            // and keeps it alive in the meantime.
+            if (currentlyActiveView == view) {
+                this.clearActiveView()
+            }
             prevCount = views.count()
         }
 

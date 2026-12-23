@@ -14,8 +14,6 @@ class BlueskyVideoModule : Module() {
         lateinit var audioFocusManager: AudioFocusManager
     }
 
-    private var wasPlaying = false
-
     override fun definition() =
         ModuleDefinition {
             Name("BlueskyVideo")
@@ -26,13 +24,12 @@ class BlueskyVideoModule : Module() {
 
             OnActivityEntersForeground {
                 ViewManager.isAppBackgrounded = false
-                ViewManager.getActiveView()?.onAppForegrounded(wasPlaying)
-                wasPlaying = false
+                ViewManager.getActiveView()?.onAppForegrounded()
             }
 
             OnActivityEntersBackground {
                 ViewManager.isAppBackgrounded = true
-                wasPlaying = ViewManager.getActiveView()?.onAppBackgrounded() ?: false
+                ViewManager.getActiveView()?.onAppBackgrounded()
             }
 
             AsyncFunction("updateActiveVideoViewAsync") {
