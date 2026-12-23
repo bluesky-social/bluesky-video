@@ -216,6 +216,7 @@ class BlueskyVideoView(
 
         this.isLoading = false
         this.ignoreAutoplay = false
+        this.isRecoveringFromBackground = false
 
         this.pause()
 
