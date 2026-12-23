@@ -42,6 +42,11 @@ class BlueskyVideoView(
 
     private var progressTracker: ProgressTracker? = null
     private var isRecoveringFromBackground = false
+    private var resumeOnForeground = false
+
+    // Whether the player has yet to start for the first time. Later STATE_READY changes, e.g. after
+    // a stall, must not start a video that the user paused.
+    private var isAwaitingFirstStart = false
     private var savedPosition: Long = 0L
 
     var url: Uri? = null
@@ -188,6 +193,7 @@ class BlueskyVideoView(
         }
 
         this.isLoading = true
+        this.isAwaitingFirstStart = true
 
         val player = this.createExoPlayer()
         this.player = player
@@ -220,6 +226,11 @@ class BlueskyVideoView(
 
         this.pause()
 
+        // Only an unmuted player holds audio focus. Give it back so other apps can resume.
+        if (player.volume > 0f) {
+            BlueskyVideoModule.audioFocusManager.abandonAudioFocus()
+        }
+
         if (!surfaceIsGoingAway) {
             player.clearVideoSurface()
         }
@@ -238,25 +249,26 @@ class BlueskyVideoView(
         }
     }
 
-    internal fun onAppBackgrounded(): Boolean {
-        if (this.isFullscreen) return false
-        val player = this.player ?: return false
-        val wasPlaying = player.isPlaying
+    internal fun onAppBackgrounded() {
+        if (this.isFullscreen) return
+        val player = this.player ?: return
+        val isStarting = this.isAwaitingFirstStart && (this.autoplay || this.ignoreAutoplay)
+        val isStillRecovering = this.isRecoveringFromBackground && this.resumeOnForeground
+        this.resumeOnForeground = player.playWhenReady || isStarting || isStillRecovering
         this.savedPosition = player.currentPosition
         this.pause()
         this.mute()
         player.stop()
-        return wasPlaying
     }
 
-    internal fun onAppForegrounded(wasPlaying: Boolean) {
+    internal fun onAppForegrounded() {
         if (this.isFullscreen) return
         val player = this.player ?: return
         if (player.playbackState == Player.STATE_IDLE) {
             this.isLoading = true
             this.isRecoveringFromBackground = true
+            this.isAwaitingFirstStart = false
 
-            val shouldPlay = wasPlaying || this.autoplay
             val listener = object : Player.Listener {
                 private fun cleanup() {
                     player.removeListener(this)
@@ -266,7 +278,7 @@ class BlueskyVideoView(
 
                 override fun onRenderedFirstFrame() {
                     cleanup()
-                    if (shouldPlay) {
+                    if (this@BlueskyVideoView.resumeOnForeground) {
                         this@BlueskyVideoView.play()
                         if (!this@BlueskyVideoView.beginMuted) {
                             this@BlueskyVideoView.unmute()
@@ -294,8 +306,9 @@ class BlueskyVideoView(
 
     override fun onDetachedFromWindow() {
         // The player is normally released already, by the surfaceDestroyed callback set up in init.
-        ViewManager.removeView(this)
+        // removeView deactivates this view, which would otherwise release it the blocking way.
         this.destroy(surfaceIsGoingAway = true)
+        ViewManager.removeView(this)
         super.onDetachedFromWindow()
     }
 
@@ -459,7 +472,12 @@ class BlueskyVideoView(
                 when (playbackState) {
                     ExoPlayer.STATE_READY -> {
                         val view = this@BlueskyVideoView
-                        if (!view.isRecoveringFromBackground && (view.autoplay || view.ignoreAutoplay)) {
+                        if (
+                            view.isAwaitingFirstStart &&
+                            !view.isRecoveringFromBackground &&
+                            (view.autoplay || view.ignoreAutoplay)
+                        ) {
+                            view.isAwaitingFirstStart = false
                             view.isLoading = false
                             view.play()
                             if (!view.beginMuted) {

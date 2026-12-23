@@ -49,15 +49,13 @@ class AudioFocusManager(
     }
 
     fun abandonAudioFocus() {
-        currentFocusRequest?.let {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                audioManager?.abandonAudioFocusRequest(it)
-            } else {
-                @Suppress("DEPRECATION")
-                audioManager?.abandonAudioFocus(this)
-            }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            currentFocusRequest?.let { audioManager?.abandonAudioFocusRequest(it) }
+            currentFocusRequest = null
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager?.abandonAudioFocus(this)
         }
-        currentFocusRequest = null
     }
 
     override fun onAudioFocusChange(focusChange: Int) {
