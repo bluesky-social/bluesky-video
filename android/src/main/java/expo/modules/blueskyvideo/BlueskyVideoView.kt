@@ -216,12 +216,16 @@ class BlueskyVideoView(
 
         this.isLoading = false
         this.ignoreAutoplay = false
+        this.isRecoveringFromBackground = false
 
         this.pause()
 
         if (!surfaceIsGoingAway) {
             player.clearVideoSurface()
         }
+        // A release that doesn't wait is reported to listeners as a timeout error, which would
+        // reach JS as a playback failure.
+        player.removeListener(this.playerListener)
         player.release()
         this.player = null
         this.playerView.player = null
@@ -448,6 +452,54 @@ class BlueskyVideoView(
                 .build()
         }
 
+    private val playerListener =
+        object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                super.onPlaybackStateChanged(playbackState)
+                when (playbackState) {
+                    ExoPlayer.STATE_READY -> {
+                        val view = this@BlueskyVideoView
+                        if (!view.isRecoveringFromBackground && (view.autoplay || view.ignoreAutoplay)) {
+                            view.isLoading = false
+                            view.play()
+                            if (!view.beginMuted) {
+                                view.unmute()
+                            }
+                        }
+                    }
+                }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                val view = this@BlueskyVideoView
+                if (view.isPlaying != isPlaying) {
+                    view.isPlaying = isPlaying
+                }
+                if (isPlaying) {
+                    view.addProgressTracker()
+                } else {
+                    view.removeProgressTracker()
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                val view = this@BlueskyVideoView
+                view.isLoading = false
+                view.onError(
+                    buildMap {
+                        put("error", "Failed to load video")
+                        error.message?.let { put("errorDescription", it) }
+                        put("errorCode", error.errorCode)
+                        put("errorCodeName", error.errorCodeName)
+                        // ERROR_CODE_IO_BAD_HTTP_STATUS doesn't say which status
+                        (error.cause as? HttpDataSource.InvalidResponseCodeException)?.let {
+                            put("httpResponseCode", it.responseCode)
+                        }
+                    },
+                )
+            }
+        }
+
     private fun createExoPlayer(): ExoPlayer =
         ExoPlayer
             .Builder(context)
@@ -462,54 +514,7 @@ class BlueskyVideoView(
                 repeatMode = ExoPlayer.REPEAT_MODE_ALL
                 playWhenReady = false
                 volume = 0f
-                addListener(
-                    object : Player.Listener {
-                        override fun onPlaybackStateChanged(playbackState: Int) {
-                            super.onPlaybackStateChanged(playbackState)
-                            when (playbackState) {
-                                ExoPlayer.STATE_READY -> {
-                                    val view = this@BlueskyVideoView
-                                    if (!view.isRecoveringFromBackground && (view.autoplay || view.ignoreAutoplay)) {
-                                        view.isLoading = false
-                                        view.play()
-                                        if (!view.beginMuted) {
-                                            view.unmute()
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        override fun onIsPlayingChanged(isPlaying: Boolean) {
-                            val view = this@BlueskyVideoView
-                            if (view.isPlaying != isPlaying) {
-                                view.isPlaying = isPlaying
-                            }
-                            if (isPlaying) {
-                                view.addProgressTracker()
-                            } else {
-                                view.removeProgressTracker()
-                            }
-                        }
-
-                        override fun onPlayerError(error: PlaybackException) {
-                            val view = this@BlueskyVideoView
-                            view.isLoading = false
-                            view.onError(
-                                buildMap {
-                                    put("error", "Failed to load video")
-                                    error.message?.let { put("errorDescription", it) }
-                                    put("errorCode", error.errorCode)
-                                    put("errorCodeName", error.errorCodeName)
-                                    // ERROR_CODE_IO_BAD_HTTP_STATUS doesn't say which status
-                                    (error.cause as? HttpDataSource.InvalidResponseCodeException)?.let {
-                                        put("httpResponseCode", it.responseCode)
-                                    }
-                                },
-                            )
-                        }
-                    },
-                )
+                addListener(playerListener)
             }
 
     private fun addProgressTracker() {
